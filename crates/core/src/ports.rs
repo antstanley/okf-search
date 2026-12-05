@@ -2,7 +2,7 @@
 //! and shared domain transfer records inside `okf-search-core`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use okf_search_types::{
     AdmissionPolicy, BundleKey, BundleRegistration, ComputationMetadata, Concept, ContentHash,
@@ -14,8 +14,10 @@ use okf_search_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::body_index::BodyIndex;
 use crate::dependencies::{DependencyRecord, ReverseDependencyIndex};
 use crate::error::{CoreError, ParseError};
+use crate::metadata_index::MetadataIndex;
 
 /// Input passed across the `DocumentParser` port boundary.
 #[derive(Debug, Clone, Copy)]
@@ -766,6 +768,34 @@ impl DependencyLookup for ReverseDependencyIndex {
     }
 }
 
+/// Lazy generation-pinned query index cache (`MetadataIndex` and `BodyIndex`) shared by
+/// snapshots of the same immutable generation.
+#[derive(Debug, Default)]
+pub struct CachedQueryIndexes {
+    metadata: OnceLock<MetadataIndex>,
+    body: OnceLock<BodyIndex>,
+}
+
+impl CachedQueryIndexes {
+    /// Creates an empty lazy index cache for one immutable generation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the cached `MetadataIndex`, building it once on first demand.
+    #[must_use]
+    pub fn metadata(&self, state: &GenerationState) -> &MetadataIndex {
+        self.metadata.get_or_init(|| MetadataIndex::build(state))
+    }
+
+    /// Returns the cached `BodyIndex`, building it once on first demand.
+    #[must_use]
+    pub fn body(&self, state: &GenerationState) -> &BodyIndex {
+        self.body.get_or_init(|| BodyIndex::build(state))
+    }
+}
+
 /// Read-only generation-pinned snapshot view served to `QueryEngine`.
 pub trait IndexSnapshot: Send + Sync {
     /// Returns the committed generation summary.
@@ -773,6 +803,12 @@ pub trait IndexSnapshot: Send + Sync {
 
     /// Returns the full immutable generation state for query execution.
     fn state(&self) -> &GenerationState;
+
+    /// Returns the generation-cached `MetadataIndex` (lazily built on first demand).
+    fn metadata_index(&self) -> &MetadataIndex;
+
+    /// Returns the generation-cached `BodyIndex` (lazily built on first demand).
+    fn body_index(&self) -> &BodyIndex;
 
     /// Returns cached retained source text for `key` if stored inside the generation.
     fn stored_source_text(&self, key: &DocumentKey) -> Option<&str> {
@@ -839,6 +875,19 @@ pub trait IndexStore: Send {
 
     /// Returns the compact manifest header of the current generation, if any.
     fn manifest_header(&self) -> Result<Option<IndexManifestHeader>, CoreError>;
+
+    /// Returns lightweight generation summary and progressive shard state without loading all
+    /// document packs when supported by the backing store.
+    fn summary(&self) -> Result<Option<(IndexGeneration, Option<ShardLoadState>)>, CoreError> {
+        if self.generation()?.is_none() {
+            return Ok(None);
+        }
+        let snap = self.snapshot()?;
+        Ok(Some((
+            snap.generation().clone(),
+            snap.shard_state().cloned(),
+        )))
+    }
 
     /// Opens a generation-pinned read snapshot that never observes subsequent publishes.
     fn snapshot(&self) -> Result<Box<dyn IndexSnapshot + '_>, CoreError>;

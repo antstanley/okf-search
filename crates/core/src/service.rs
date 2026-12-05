@@ -12,7 +12,6 @@ use okf_search_types::{
     Truncation, TruncationKind, VersionVector, limits,
 };
 
-use crate::body_index::BodyIndex;
 use crate::error::CoreError;
 use crate::evidence::{EvidenceContext, identity_map_key, merge_changed_paths};
 use crate::filters::CompiledFilters;
@@ -23,7 +22,8 @@ use crate::payload::{
 };
 use crate::planner::{execute_search, make_document_search_item, make_section_search_item};
 use crate::ports::{
-    Clock, IndexSnapshot, IndexStore, SourceProvider, SourceRead, WorkBudget, WorkLimits,
+    Clock, IndexManifestHeader, IndexSnapshot, IndexStore, SourceProvider, SourceRead, WorkBudget,
+    WorkLimits,
 };
 
 /// Execution parameters shared across `QueryEngine` operations.
@@ -72,12 +72,12 @@ impl QueryEngine {
             &mut budget,
             false,
         )?;
-        let meta = MetadataIndex::build(snapshot.state());
+        let meta = snapshot.metadata_index();
         let state = snapshot.state();
 
         let matched_items = match request.by {
             LookupBy::EntityId => {
-                lookup_by_entity_id(&request.value, state, &meta, &filters, &as_of)?
+                lookup_by_entity_id(&request.value, state, meta, &filters, &as_of)?
             }
             LookupBy::ConceptKey => collect_doc_items(
                 meta.docs_by_concept_key(&request.value),
@@ -188,14 +188,14 @@ impl QueryEngine {
         let mut extra_truncations = Vec::new();
         append_unloaded_shard_truncation(&context, required_roles, &mut extra_truncations);
 
-        let meta = MetadataIndex::build(snapshot.state());
-        let body = BodyIndex::build(snapshot.state());
+        let meta = snapshot.metadata_index();
+        let body = snapshot.body_index();
         let evidence = EvidenceContext::new(snapshot.as_ref(), qctx.source);
         execute_search(
             request,
             snapshot.as_ref(),
-            &meta,
-            &body,
+            meta,
+            body,
             &filters,
             &as_of,
             context,
@@ -236,7 +236,7 @@ impl QueryEngine {
             &mut budget,
             false,
         )?;
-        let meta = MetadataIndex::build(snapshot.state());
+        let meta = snapshot.metadata_index();
         if meta.doc_by_entity_id(&request.seed_id).is_none() {
             return Err(CoreError::NotFound {
                 message: format!("seed entity '{}' not found", request.seed_id),
@@ -246,7 +246,7 @@ impl QueryEngine {
         let direction = request.direction.unwrap_or(TraversalDirection::Both);
         let (nodes, edges, occurrences) = traverse_graph(
             snapshot.state(),
-            &meta,
+            meta,
             request,
             direction,
             depth,
@@ -300,10 +300,10 @@ impl QueryEngine {
         )?;
         // Per-document source availability is checked below so lazy single-bucket source shards work.
 
-        let meta = MetadataIndex::build(snapshot.state());
+        let meta = snapshot.metadata_index();
         let state = snapshot.state();
         let (doc_key, resolved_entity_id, line_span, ancestry) =
-            resolve_read_target(&request.target, state, &meta)?;
+            resolve_read_target(&request.target, state, meta)?;
         let doc = state
             .documents
             .get(&doc_key)
@@ -374,7 +374,7 @@ impl QueryEngine {
     ) -> Result<StatusResult, CoreError> {
         let as_of = resolve_as_of(request.as_of.as_ref(), qctx);
         let freshness = request.freshness.unwrap_or(qctx.default_freshness);
-        if store.generation()?.is_none() {
+        let Some((generation, shard_state)) = store.summary()? else {
             return Ok(StatusResult {
                 indexed: false,
                 generation: None,
@@ -392,20 +392,32 @@ impl QueryEngine {
                     shard_state: None,
                 },
             });
-        }
-        let snapshot = store.snapshot()?;
+        };
         let mut budget = WorkBudget::new(qctx.work_limits);
-        let context = build_result_context(
-            snapshot.as_ref(),
-            qctx.source,
+        let staleness = if freshness == FreshnessMode::Unchecked {
+            StalenessReport::default()
+        } else if let Some(header) = store.manifest_header()? {
+            inspect_freshness_from_header(&header, qctx.source, freshness, &mut budget, true)?
+        } else {
+            let snapshot = store.snapshot()?;
+            inspect_freshness(snapshot.as_ref(), qctx.source, freshness, &mut budget, true)?
+        };
+        let context = ResultContext {
+            schema_version: limits::WIRE_SCHEMA_VERSION,
+            generation_id: Some(generation.generation_id.clone()),
+            as_of,
             freshness,
-            &as_of,
-            &mut budget,
-            true,
-        )?;
+            versions: generation.versions.clone(),
+            bundles: generation.bundles.clone(),
+            coverage: generation.coverage.clone(),
+            staleness,
+            source_identities: BTreeMap::new(),
+            sources_table: BTreeMap::new(),
+            shard_state,
+        };
         Ok(StatusResult {
             indexed: true,
-            generation: Some(snapshot.generation().clone()),
+            generation: Some(generation),
             context,
         })
     }
@@ -651,6 +663,67 @@ fn build_result_context(
         sources_table: BTreeMap::new(),
         shard_state: snapshot.shard_state().cloned(),
     })
+}
+
+fn inspect_freshness_from_header(
+    header: &IndexManifestHeader,
+    source: &dyn SourceProvider,
+    mode: FreshnessMode,
+    budget: &mut WorkBudget,
+    check_membership: bool,
+) -> Result<StalenessReport, CoreError> {
+    if mode == FreshnessMode::Unchecked {
+        return Ok(StalenessReport::default());
+    }
+    let mut changed = BTreeSet::new();
+    if check_membership {
+        for bundle in &header.bundles {
+            if let Ok(enumerated) =
+                source.enumerate_bundle(&bundle.bundle_key, &bundle.policy, budget)
+            {
+                for file in enumerated.files {
+                    let key = DocumentKey::new(bundle.bundle_key.clone(), file.relative_path);
+                    if !header.files.contains_key(&key) {
+                        changed.insert(identity_map_key(&key));
+                    }
+                }
+            }
+        }
+    }
+    for (key, entry) in &header.files {
+        let Some(stat) = source.stat_file(&key.bundle_key, &key.relative_path)? else {
+            if source.has_bundle(&key.bundle_key) || entry.modified_at.is_some() {
+                changed.insert(identity_map_key(key));
+            }
+            continue;
+        };
+        if stat.byte_len != entry.byte_len || stat.modified_at != entry.modified_at {
+            changed.insert(identity_map_key(key));
+            continue;
+        }
+        if mode == FreshnessMode::Content && entry.kind != DocumentKind::Artifact {
+            let read = source.read_bytes_bounded(
+                &key.bundle_key,
+                &key.relative_path,
+                limits::DOCUMENT_BYTES_HARD_MAX,
+                budget,
+            )?;
+            match read {
+                SourceRead::BudgetExceeded => break,
+                SourceRead::Bytes { bytes, .. } => {
+                    if content_hash_bytes(&bytes) != entry.source_hash {
+                        changed.insert(identity_map_key(key));
+                    }
+                }
+                SourceRead::NotFound | SourceRead::Oversized { .. } => {
+                    changed.insert(identity_map_key(key));
+                }
+            }
+        }
+    }
+    let mut report = StalenessReport::default();
+    merge_changed_paths(&mut report, &changed);
+    Ok(report)
 }
 
 fn inspect_freshness(

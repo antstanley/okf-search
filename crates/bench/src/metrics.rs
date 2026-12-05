@@ -37,6 +37,20 @@ pub enum EvalArm {
 }
 
 impl EvalArm {
+    /// Complete ordered list of all 10 equal-budget Spec 08 ablation arms.
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::MetadataOnly,
+        Self::BodyOnly,
+        Self::Bm25f,
+        Self::Identifiers,
+        Self::NoNavCredit,
+        Self::RelationLinks,
+        Self::RelationCitations,
+        Self::RelationBoth,
+        Self::LiteralBaseline,
+    ];
+
     /// Canonical arm identifier string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

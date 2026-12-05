@@ -2,23 +2,26 @@
 //! WebAssembly runtime index store.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use okf_search_types::{
     DocumentKey, GenerationId, IndexGeneration, ShardLoadState, ShardManifest, SourceRegion,
 };
 
+use crate::body_index::BodyIndex;
 use crate::dependencies::{DependencyRecord, ReverseDependencyIndex};
 use crate::error::CoreError;
+use crate::metadata_index::MetadataIndex;
 use crate::ports::{
-    DependencyLookup, DocumentFacts, FactRetention, GenerationState, IndexManifestHeader,
-    IndexSnapshot, IndexStore, PublishOutcome, RegionTerms, WriteBatch,
+    CachedQueryIndexes, DependencyLookup, DocumentFacts, FactRetention, GenerationState,
+    IndexManifestHeader, IndexSnapshot, IndexStore, PublishOutcome, RegionTerms, WriteBatch,
 };
 
 /// Immutable generation-pinned snapshot returned by `MemoryStore::snapshot`.
 #[derive(Debug, Clone)]
 pub struct MemorySnapshot {
     state: Arc<GenerationState>,
+    indexes: Arc<CachedQueryIndexes>,
 }
 
 impl IndexSnapshot for MemorySnapshot {
@@ -28,6 +31,14 @@ impl IndexSnapshot for MemorySnapshot {
 
     fn state(&self) -> &GenerationState {
         &self.state
+    }
+
+    fn metadata_index(&self) -> &MetadataIndex {
+        self.indexes.metadata(&self.state)
+    }
+
+    fn body_index(&self) -> &BodyIndex {
+        self.indexes.body(&self.state)
     }
 }
 
@@ -46,7 +57,8 @@ pub struct PendingShardEntries {
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     current: Option<Arc<GenerationState>>,
-    rev_deps: Option<ReverseDependencyIndex>,
+    indexes: Arc<CachedQueryIndexes>,
+    rev_deps: OnceLock<ReverseDependencyIndex>,
     sharded_manifest: Option<ShardManifest>,
     loaded_shards: BTreeSet<String>,
     pending_shards: PendingShardEntries,
@@ -62,16 +74,10 @@ impl MemoryStore {
     /// Initializes a `MemoryStore` directly from an already decoded `GenerationState`.
     #[must_use]
     pub fn from_state(state: GenerationState) -> Self {
-        let deps_map: BTreeMap<DocumentKey, DependencyRecord> = state
-            .documents
-            .iter()
-            .map(|(k, d)| (k.clone(), d.dependencies.clone()))
-            .collect();
-        let rev_deps = ReverseDependencyIndex::build(&deps_map);
-        assert_eq!(deps_map.len(), state.documents.len());
         Self {
             current: Some(Arc::new(state)),
-            rev_deps: Some(rev_deps),
+            indexes: Arc::new(CachedQueryIndexes::new()),
+            rev_deps: OnceLock::new(),
             sharded_manifest: None,
             loaded_shards: BTreeSet::new(),
             pending_shards: PendingShardEntries::default(),
@@ -88,7 +94,8 @@ impl MemoryStore {
         assert!(manifest.shard_count.is_power_of_two());
         Self {
             current: Some(Arc::new(initial_state)),
-            rev_deps: Some(ReverseDependencyIndex::default()),
+            indexes: Arc::new(CachedQueryIndexes::new()),
+            rev_deps: OnceLock::new(),
             sharded_manifest: Some(manifest),
             loaded_shards: BTreeSet::new(),
             pending_shards: PendingShardEntries::default(),
@@ -129,11 +136,6 @@ impl MemoryStore {
         assert_ne!(shard_id, "");
         self.loaded_shards.insert(shard_id);
         self.pending_shards = pending_shards;
-        let deps_map: BTreeMap<DocumentKey, DependencyRecord> = new_state
-            .documents
-            .iter()
-            .map(|(k, d)| (k.clone(), d.dependencies.clone()))
-            .collect();
         let shard_state = new_state.shard_state.clone().unwrap_or(ShardLoadState {
             total_shards: 0,
             loaded_shards: 0,
@@ -141,7 +143,8 @@ impl MemoryStore {
             unloaded_roles: Vec::new(),
             missing_shard_ids: Vec::new(),
         });
-        self.rev_deps = Some(ReverseDependencyIndex::build(&deps_map));
+        self.rev_deps = OnceLock::new();
+        self.indexes = Arc::new(CachedQueryIndexes::new());
         self.current = Some(Arc::new(new_state));
         assert!(self.current.is_some());
         shard_state
@@ -160,6 +163,13 @@ impl IndexStore for MemoryStore {
         Ok(self.current.as_ref().map(|s| s.manifest_header()))
     }
 
+    fn summary(&self) -> Result<Option<(IndexGeneration, Option<ShardLoadState>)>, CoreError> {
+        Ok(self
+            .current
+            .as_ref()
+            .map(|s| (s.generation.clone(), s.shard_state.clone())))
+    }
+
     fn snapshot(&self) -> Result<Box<dyn IndexSnapshot + '_>, CoreError> {
         let Some(ref arc) = self.current else {
             return Err(CoreError::NotIndexed {
@@ -169,11 +179,23 @@ impl IndexStore for MemoryStore {
         assert_ne!(arc.generation.generation_id.as_str(), "");
         Ok(Box::new(MemorySnapshot {
             state: Arc::clone(arc),
+            indexes: Arc::clone(&self.indexes),
         }))
     }
 
     fn dependency_index(&self) -> Result<Option<&dyn DependencyLookup>, CoreError> {
-        Ok(self.rev_deps.as_ref().map(|d| d as &dyn DependencyLookup))
+        let Some(ref state) = self.current else {
+            return Ok(None);
+        };
+        let rev = self.rev_deps.get_or_init(|| {
+            let deps_map: BTreeMap<DocumentKey, DependencyRecord> = state
+                .documents
+                .iter()
+                .map(|(k, d)| (k.clone(), d.dependencies.clone()))
+                .collect();
+            ReverseDependencyIndex::build(&deps_map)
+        });
+        Ok(Some(rev as &dyn DependencyLookup))
     }
 
     fn extraction_facts(
@@ -195,13 +217,8 @@ impl IndexStore for MemoryStore {
 
     fn publish(&mut self, batch: WriteBatch) -> Result<PublishOutcome, CoreError> {
         let gen_id = batch.state.generation.generation_id.clone();
-        let deps_map: BTreeMap<DocumentKey, DependencyRecord> = batch
-            .state
-            .documents
-            .iter()
-            .map(|(k, d)| (k.clone(), d.dependencies.clone()))
-            .collect();
-        self.rev_deps = Some(ReverseDependencyIndex::build(&deps_map));
+        self.rev_deps = OnceLock::new();
+        self.indexes = Arc::new(CachedQueryIndexes::new());
         self.current = Some(Arc::new(batch.state));
         // Direct mutation supersedes any prior partial sharded manifest tracking.
         self.sharded_manifest = None;

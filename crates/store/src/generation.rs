@@ -6,27 +6,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use okf_search_core::body_index::BodyIndex;
 use okf_search_core::dependencies::{DependencyRecord, ReverseDependencyIndex};
+use okf_search_core::metadata_index::MetadataIndex;
 use okf_search_core::{
-    CoreError, DependencyLookup, DocumentFacts, FactRetention, FileManifestEntry, GenerationState,
-    IndexManifestHeader, IndexSnapshot, IndexStore, IndexedDocument, PublishOutcome, RegionTerms,
-    WriteBatch,
+    CachedQueryIndexes, CoreError, DependencyLookup, DocumentFacts, FactRetention,
+    FileManifestEntry, GenerationState, IndexManifestHeader, IndexSnapshot, IndexStore,
+    IndexedDocument, PublishOutcome, RegionTerms, WriteBatch,
 };
 use okf_search_types::limits::{POINTER_SELECT_RETRIES_MAX, STORE_FORMAT_VERSION};
 use okf_search_types::{
     Concept, DocumentKey, DocumentRecord, FootnoteDefinition, GenerationId, IndexGeneration,
-    ReferenceOccurrence, RelationEdge, Section, SourceDeclaration, SourceRegion, Timestamp,
-    VersionVector,
+    ReferenceOccurrence, RelationEdge, Section, ShardLoadState, SourceDeclaration, SourceRegion,
+    Timestamp, VersionVector,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::durable::{
     ExclusiveLockGuard, SharedLeaseGuard, sync_dir, sync_file, try_lock_lease_for_reclaim,
-    write_atomic, write_atomic_checked_commit,
+    write_atomic_checked_commit, write_staged_atomic,
 };
 use crate::packs::{
     ObjectCategory, ensure_object_dirs, is_hex_64, read_pack, sync_object_dirs, write_pack,
@@ -158,7 +160,8 @@ struct VerifiedGeneration {
 #[derive(Debug)]
 pub struct NativeSnapshot {
     _lease: SharedLeaseGuard,
-    state: GenerationState,
+    state: Arc<GenerationState>,
+    indexes: Arc<CachedQueryIndexes>,
 }
 
 impl IndexSnapshot for NativeSnapshot {
@@ -168,6 +171,14 @@ impl IndexSnapshot for NativeSnapshot {
 
     fn state(&self) -> &GenerationState {
         &self.state
+    }
+
+    fn metadata_index(&self) -> &MetadataIndex {
+        self.indexes.metadata(&self.state)
+    }
+
+    fn body_index(&self) -> &BodyIndex {
+        self.indexes.body(&self.state)
     }
 }
 
@@ -185,7 +196,8 @@ pub struct NativeStore {
     manifest: Option<IndexManifestHeader>,
     tables: Option<TablesManifest>,
     doc_refs: BTreeMap<DocumentKey, DocObjectRefs>,
-    deps: Option<ReverseDependencyIndex>,
+    deps: OnceLock<ReverseDependencyIndex>,
+    cached_snapshot: OnceLock<(Arc<GenerationState>, Arc<CachedQueryIndexes>)>,
 }
 
 impl NativeStore {
@@ -223,7 +235,8 @@ impl NativeStore {
             manifest: None,
             tables: None,
             doc_refs: BTreeMap::new(),
-            deps: None,
+            deps: OnceLock::new(),
+            cached_snapshot: OnceLock::new(),
         };
         store.refresh()?;
         Ok(store)
@@ -260,7 +273,6 @@ impl NativeStore {
         }
 
         let verified = self.select_and_verify_current()?;
-        let deps = load_reverse_deps(&self.root.join("objects"), &verified.doc_refs)?;
         debug!(
             generation = %verified.pointer.generation_id,
             docs = verified.doc_refs.len(),
@@ -272,7 +284,8 @@ impl NativeStore {
         self.manifest = Some(verified.manifest);
         self.tables = Some(verified.tables);
         self.doc_refs = verified.doc_refs;
-        self.deps = Some(deps);
+        self.deps = OnceLock::new();
+        self.cached_snapshot = OnceLock::new();
         Ok(())
     }
 
@@ -283,7 +296,8 @@ impl NativeStore {
         self.manifest = None;
         self.tables = None;
         self.doc_refs.clear();
-        self.deps = None;
+        self.deps = OnceLock::new();
+        self.cached_snapshot = OnceLock::new();
     }
 
     fn select_and_verify_current(&self) -> Result<VerifiedGeneration, CoreError> {
@@ -501,17 +515,7 @@ impl NativeStore {
         self.pinned_lease = SharedLeaseGuard::acquire_existing(&new_lease_path).ok();
         self.reclaim_old_generations(&gen_id, prev_gen_id.as_ref());
 
-        // Update cached in-memory state after durable commit.
-        let mut deps_index = ReverseDependencyIndex::default();
-        for (doc_key, doc) in &next_state.documents {
-            deps_index.insert_record(doc_key, &doc.dependencies);
-        }
-        self.manifest = Some(next_state.manifest_header());
-        self.summary = Some(next_state.generation);
-        self.current_pointer = Some(pointer);
-        self.tables = Some(next_tables);
-        self.doc_refs = next_doc_refs;
-        self.deps = Some(deps_index);
+        self.update_in_memory_cache(next_state, pointer, next_tables, next_doc_refs);
 
         info!(
             generation = %gen_id,
@@ -528,6 +532,44 @@ impl NativeStore {
             objects_written,
             compacted,
         })
+    }
+
+    fn update_in_memory_cache(
+        &mut self,
+        next_state: GenerationState,
+        pointer: CurrentPointer,
+        next_tables: TablesManifest,
+        next_doc_refs: BTreeMap<DocumentKey, DocObjectRefs>,
+    ) {
+        let mut deps_index = ReverseDependencyIndex::default();
+        for (doc_key, doc) in &next_state.documents {
+            deps_index.insert_record(doc_key, &doc.dependencies);
+        }
+        let manifest_hdr = next_state.manifest_header();
+        let gen_summary = next_state.generation.clone();
+        let mut cached_state = GenerationState {
+            generation: next_state.generation,
+            excluded_paths: next_state.excluded_paths,
+            documents: next_state.documents,
+            facts: BTreeMap::new(),
+            shard_state: None,
+        };
+        if !self.options.retain_source_text {
+            for doc in cached_state.documents.values_mut() {
+                doc.source_text = None;
+            }
+        }
+        self.manifest = Some(manifest_hdr);
+        self.summary = Some(gen_summary);
+        self.current_pointer = Some(pointer);
+        self.tables = Some(next_tables);
+        self.doc_refs = next_doc_refs;
+        self.deps = OnceLock::new();
+        let _ = self.deps.set(deps_index);
+        self.cached_snapshot = OnceLock::new();
+        let _ = self
+            .cached_snapshot
+            .set((Arc::new(cached_state), Arc::new(CachedQueryIndexes::new())));
     }
 
     fn commit_current_pointer(&mut self, pointer: &CurrentPointer) -> Result<(), CoreError> {
@@ -586,6 +628,16 @@ impl IndexStore for NativeStore {
         Ok(self.manifest.clone())
     }
 
+    fn summary(&self) -> Result<Option<(IndexGeneration, Option<ShardLoadState>)>, CoreError> {
+        if self.disabled_indeterminate {
+            return Err(CoreError::IndeterminateCommit {
+                message: "store handle disabled after indeterminate commit; reopen store"
+                    .to_owned(),
+            });
+        }
+        Ok(self.summary.clone().map(|s| (s, None)))
+    }
+
     fn snapshot(&self) -> Result<Box<dyn IndexSnapshot + '_>, CoreError> {
         if self.disabled_indeterminate {
             return Err(CoreError::IndeterminateCommit {
@@ -615,18 +667,28 @@ impl IndexStore for NativeStore {
                 ),
             }
         })?;
-        let objects_root = self.root.join("objects");
-        let documents = load_indexed_documents(&objects_root, &self.doc_refs)?;
-        let state = GenerationState {
-            generation: summary.clone(),
-            excluded_paths: manifest.excluded_paths.clone(),
-            documents,
-            facts: BTreeMap::new(),
-            shard_state: None,
+        let (state_arc, indexes_arc) = if let Some((s, i)) = self.cached_snapshot.get() {
+            (Arc::clone(s), Arc::clone(i))
+        } else {
+            let objects_root = self.root.join("objects");
+            let documents = load_indexed_documents(&objects_root, &self.doc_refs)?;
+            let state = Arc::new(GenerationState {
+                generation: summary.clone(),
+                excluded_paths: manifest.excluded_paths.clone(),
+                documents,
+                facts: BTreeMap::new(),
+                shard_state: None,
+            });
+            let indexes = Arc::new(CachedQueryIndexes::new());
+            let _ = self
+                .cached_snapshot
+                .set((Arc::clone(&state), Arc::clone(&indexes)));
+            (state, indexes)
         };
         Ok(Box::new(NativeSnapshot {
             _lease: lease,
-            state,
+            state: state_arc,
+            indexes: indexes_arc,
         }))
     }
 
@@ -637,7 +699,15 @@ impl IndexStore for NativeStore {
                     .to_owned(),
             });
         }
-        Ok(self.deps.as_ref().map(|d| d as &dyn DependencyLookup))
+        if self.current_pointer.is_none() {
+            return Ok(None);
+        }
+        if let Some(existing) = self.deps.get() {
+            return Ok(Some(existing as &dyn DependencyLookup));
+        }
+        let loaded = load_reverse_deps(&self.root.join("objects"), &self.doc_refs)?;
+        let _ = self.deps.set(loaded);
+        Ok(self.deps.get().map(|d| d as &dyn DependencyLookup))
     }
 
     fn extraction_facts(
@@ -886,16 +956,14 @@ fn stage_generation_dir(
     })?;
     drop(lease_file);
 
-    let summary_bytes =
-        serde_json::to_vec_pretty(&state.generation).map_err(|e| CoreError::IoError {
-            message: format!("failed serializing summary.json: {e}"),
-        })?;
+    let summary_bytes = serde_json::to_vec(&state.generation).map_err(|e| CoreError::IoError {
+        message: format!("failed serializing summary.json: {e}"),
+    })?;
     let disk_manifest = DiskManifestHeader::from_header(state.manifest_header());
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&disk_manifest).map_err(|e| CoreError::IoError {
-            message: format!("failed serializing manifest.json: {e}"),
-        })?;
-    let tables_bytes = serde_json::to_vec_pretty(tables).map_err(|e| CoreError::IoError {
+    let manifest_bytes = serde_json::to_vec(&disk_manifest).map_err(|e| CoreError::IoError {
+        message: format!("failed serializing manifest.json: {e}"),
+    })?;
+    let tables_bytes = serde_json::to_vec(tables).map_err(|e| CoreError::IoError {
         message: format!("failed serializing tables.json: {e}"),
     })?;
 
@@ -907,15 +975,14 @@ fn stage_generation_dir(
     let objects_payload = GenerationObjects {
         objects: live_objs.into_iter().collect(),
     };
-    let objects_bytes =
-        serde_json::to_vec_pretty(&objects_payload).map_err(|e| CoreError::IoError {
-            message: format!("failed serializing objects.json: {e}"),
-        })?;
+    let objects_bytes = serde_json::to_vec(&objects_payload).map_err(|e| CoreError::IoError {
+        message: format!("failed serializing objects.json: {e}"),
+    })?;
 
-    write_atomic(&gen_dir.join("summary.json"), &summary_bytes).map_err(|e| io_err(&e))?;
-    write_atomic(&gen_dir.join("manifest.json"), &manifest_bytes).map_err(|e| io_err(&e))?;
-    write_atomic(&gen_dir.join("tables.json"), &tables_bytes).map_err(|e| io_err(&e))?;
-    write_atomic(&gen_dir.join("objects.json"), &objects_bytes).map_err(|e| io_err(&e))?;
+    write_staged_atomic(&gen_dir.join("summary.json"), &summary_bytes).map_err(|e| io_err(&e))?;
+    write_staged_atomic(&gen_dir.join("manifest.json"), &manifest_bytes).map_err(|e| io_err(&e))?;
+    write_staged_atomic(&gen_dir.join("tables.json"), &tables_bytes).map_err(|e| io_err(&e))?;
+    write_staged_atomic(&gen_dir.join("objects.json"), &objects_bytes).map_err(|e| io_err(&e))?;
     sync_dir(&gen_dir).map_err(|e| io_err(&e))?;
     sync_dir(&store_root.join("generations")).map_err(|e| io_err(&e))?;
 

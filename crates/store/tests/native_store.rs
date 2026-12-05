@@ -357,7 +357,7 @@ fn corruption_and_incompatible_version_are_rejected_before_decompression() {
     )
     .expect("commit");
 
-    // 1. Corrupt a shard pack byte -> snapshot() fails with CorruptStore
+    // 1. Corrupt a shard pack byte -> reopened snapshot() fails with CorruptStore
     let shards_dir = dir.path().join("objects/shards");
     let shard_file = fs::read_dir(&shards_dir)
         .expect("read shards")
@@ -369,10 +369,12 @@ fn corruption_and_incompatible_version_are_rejected_before_decompression() {
     let mut tampered = original_shard.clone();
     tampered[0] ^= 0xFF;
     fs::write(&shard_file, &tampered).expect("write tampered");
-    let Err(err) = store.snapshot() else {
+    let reopened = NativeStore::open(dir.path(), NativeStoreOptions::default()).expect("reopen");
+    let Err(err) = reopened.snapshot() else {
         panic!("corrupted shard pack must fail verification");
     };
     assert_eq!(err.code(), ErrorCode::CorruptStore);
+    drop(reopened);
     fs::write(&shard_file, &original_shard).expect("restore shard");
 
     // 2. Bump store_format in CURRENT -> open fails with IncompatibleIndex

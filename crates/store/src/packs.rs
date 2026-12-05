@@ -7,7 +7,7 @@ use std::path::Path;
 use okf_search_core::CoreError;
 use okf_search_types::limits::{PACK_DECOMPRESSED_BYTES_MAX, STORE_FORMAT_VERSION};
 
-use crate::durable::{sync_dir, write_atomic};
+use crate::durable::{sync_dir, write_staged_atomic};
 
 /// Four-byte `OSR1` object pack magic.
 const OSR1_MAGIC: [u8; 4] = *b"OSR1";
@@ -245,7 +245,7 @@ pub fn write_pack(
     if full_path.exists() {
         return Ok((rel_path, false));
     }
-    write_atomic(&full_path, &frame).map_err(|e| CoreError::IoError {
+    write_staged_atomic(&full_path, &frame).map_err(|e| CoreError::IoError {
         message: format!("failed writing pack '{rel_path}': {e}"),
     })?;
     Ok((rel_path, true))

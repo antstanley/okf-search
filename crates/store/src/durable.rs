@@ -69,12 +69,35 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
     assert!(parent.exists());
-    let tmp_path = stage_temp_file(parent, dest, bytes)?;
+    let tmp_path = stage_temp_file(parent, dest, bytes, true)?;
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
     sync_dir(parent)
+}
+
+/// Atomically writes an immutable staged object or generation artifact (`write` + `rename`)
+/// without issuing a per-file `F_FULLFSYNC` barrier.
+///
+/// Callers **must** invoke [`sync_dir`] (`F_FULLFSYNC` on Apple platforms, `fsync` on POSIX) on
+/// the containing directories before committing the `CURRENT` generation pointer. On non-Apple
+/// POSIX platforms, per-file `fsync` still flushes file data prior to rename.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if creation, writing, flushing, or renaming fails.
+pub fn write_staged_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    assert!(parent.exists());
+    let tmp_path = stage_temp_file(parent, dest, bytes, false)?;
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Stages a temporary file and atomically renames it onto `dest`, returning a distinct flag when
@@ -95,7 +118,7 @@ pub fn write_atomic_checked_commit(
         )
     })?;
     assert!(parent.exists());
-    let tmp_path = stage_temp_file(parent, dest, bytes).map_err(|e| (false, e))?;
+    let tmp_path = stage_temp_file(parent, dest, bytes, true).map_err(|e| (false, e))?;
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err((false, err));
@@ -109,7 +132,12 @@ pub fn write_atomic_checked_commit(
     sync_dir(parent).map_err(|e| (true, e))
 }
 
-fn stage_temp_file(parent: &Path, dest: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+fn stage_temp_file(
+    parent: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    full_barrier: bool,
+) -> io::Result<PathBuf> {
     let base_name = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -123,13 +151,42 @@ fn stage_temp_file(parent: &Path, dest: &Path, bytes: &[u8]) -> io::Result<PathB
         .write(true)
         .create_new(true)
         .open(&tmp_path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| sync_file(&file)) {
+    let write_res = file.write_all(bytes).and_then(|()| {
+        if full_barrier {
+            sync_file(&file)
+        } else {
+            sync_staged_file(&file)
+        }
+    });
+    if let Err(err) = write_res {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
     drop(file);
     Ok(tmp_path)
+}
+
+#[cfg_attr(target_vendor = "apple", allow(clippy::unnecessary_wraps))]
+fn sync_staged_file(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // On APFS, the batch's subsequent `sync_object_dirs` / `sync_dir` `F_FULLFSYNC` flushes
+        // all staged file data and renames in one volume-wide barrier prior to `CURRENT` commit.
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        match rustix::fs::fsync(file) {
+            Ok(()) => Ok(()),
+            Err(errno) => Err(io::Error::from_raw_os_error(errno.raw_os_error())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
+    }
 }
 
 /// Exclusive advisory writer lock guard held on `<store_dir>/lock`.

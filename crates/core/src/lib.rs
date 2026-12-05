@@ -31,12 +31,12 @@ pub mod snapshot;
 pub use error::{CoreError, ParseError};
 pub use memory_store::{MemorySnapshot, MemoryStore};
 pub use ports::{
-    Clock, DependencyLookup, DocumentFacts, DocumentParser, EnumeratedBundle, EnumeratedFile,
-    FactRetention, FileManifestEntry, FileStat, FixedClock, GenerationState, IndexManifestHeader,
-    IndexSnapshot, IndexStore, IndexedDocument, NullSourceProvider, ParseInput, ParseLimits,
-    ParsedCodeBlock, ParsedDocument, ParsedFieldRef, ParsedFootnoteDef, ParsedFootnoteRef,
-    ParsedHeading, ParsedLink, ParsedSourceDecl, ParsedTable, PublishOutcome, RegionTerms,
-    SourceProvider, SourceRead, WorkBudget, WorkLimits, WriteBatch,
+    CachedQueryIndexes, Clock, DependencyLookup, DocumentFacts, DocumentParser, EnumeratedBundle,
+    EnumeratedFile, FactRetention, FileManifestEntry, FileStat, FixedClock, GenerationState,
+    IndexManifestHeader, IndexSnapshot, IndexStore, IndexedDocument, NullSourceProvider,
+    ParseInput, ParseLimits, ParsedCodeBlock, ParsedDocument, ParsedFieldRef, ParsedFootnoteDef,
+    ParsedFootnoteRef, ParsedHeading, ParsedLink, ParsedSourceDecl, ParsedTable, PublishOutcome,
+    RegionTerms, SourceProvider, SourceRead, WorkBudget, WorkLimits, WriteBatch,
 };
 pub use projector::{Projector, ProjectorConfig};
 pub use service::{QueryContext, QueryEngine};
