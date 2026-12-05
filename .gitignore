@@ -11,6 +11,7 @@ packages/okf-search-wasm/dist/
 packages/okf-search-wasm/pkg/
 packages/okf-search-wasm/wasm/
 packages/okf-search-wasm/coverage/
+packages/okf-search-wasm/.vitest/
 
 # Criterion reports if generated inside repo
 criterion/

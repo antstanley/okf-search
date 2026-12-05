@@ -126,6 +126,7 @@ describe('node WASM snapshot decode, hydration & warm query', () => {
             }),
           ]
         : []),
+      { iterations: 5, warmupIterations: 1, time: 0 },
     );
   });
 

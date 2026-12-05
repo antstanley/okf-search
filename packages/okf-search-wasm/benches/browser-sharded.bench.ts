@@ -143,7 +143,7 @@ describe('browser Chromium WASM cold init, parallel sharded hydration & Worker q
       } finally {
         worker.terminate();
       }
-    }).run({ iterations: 5, warmupIterations: 1 });
+    }).run({ iterations: 5, warmupIterations: 1, time: 0 });
   });
 
   test('parallel sharded HTTP hydration: concurrency 1 vs 4 vs 6 (Stage-1 + Stage-2)', async ({
@@ -174,7 +174,7 @@ describe('browser Chromium WASM cold init, parallel sharded hydration & Worker q
         });
         idx.search({ query: sampleQuery });
       }),
-      { iterations: 5, warmupIterations: 1 },
+      { iterations: 5, warmupIterations: 1, time: 0 },
     );
     console.info(
       `[wasm-bench-browser] post_hydration_wasm_memory_bytes=${wasmOut.memory.buffer.byteLength}`,
@@ -185,12 +185,17 @@ describe('browser Chromium WASM cold init, parallel sharded hydration & Worker q
     if (!targetSourceUrl || !sampleEntityId) {
       return;
     }
+    using lazyIdx = await loadShardedIndex(manifestUrl, {
+      concurrency: 6,
+      source_mode: 'lazy',
+      ...(customFetch ? { fetch: customFetch } : {}),
+    });
     await bench('lazy single-bucket source fetch + loadShard + verified read', async () => {
       const res = await (customFetch ?? fetch)(targetSourceUrl);
       const bytes = new Uint8Array(await res.arrayBuffer());
-      probeIdx.loadShard(bytes);
-      probeIdx.read({ target: { entity_id: sampleEntityId } });
-    }).run({ iterations: 10, warmupIterations: 2 });
+      lazyIdx.loadShard(bytes);
+      lazyIdx.read({ target: { entity_id: sampleEntityId } });
+    }).run({ iterations: 10, warmupIterations: 2, time: 0 });
   });
 
   test('warm in-Worker search query latency and linear memory', async ({ bench }) => {
@@ -221,7 +226,7 @@ describe('browser Chromium WASM cold init, parallel sharded hydration & Worker q
         if ((reply.wasm_memory_bytes ?? 0) > peakWorkerMem) {
           peakWorkerMem = reply.wasm_memory_bytes ?? peakWorkerMem;
         }
-      }).run();
+      }).run({ iterations: 20, warmupIterations: 3, time: 0 });
       console.info(`[wasm-bench-browser] peak_worker_wasm_memory_bytes=${peakWorkerMem}`);
       await workerRpc(worker, { type: 'dispose' });
     } finally {
