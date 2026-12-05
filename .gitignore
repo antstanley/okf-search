@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local okf-search stores and caches
+.okf-search/
+
+# TypeScript / Node / WASM generated outputs
+node_modules/
+packages/okf-search-wasm/dist/
+packages/okf-search-wasm/pkg/
+packages/okf-search-wasm/wasm/
+packages/okf-search-wasm/coverage/
+
+# Criterion reports if generated inside repo
+criterion/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo

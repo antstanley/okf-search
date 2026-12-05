@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@nextest
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (native workspace)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (wasm32)
+        run: |
+          cargo clippy --target wasm32-unknown-unknown -p okf-search-wasm -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown -p okf-search --no-default-features -- -D warnings
+      - name: Run unit & integration tests
+        run: cargo nextest run --workspace
+      - name: Run doctests
+        run: cargo test --doc --workspace
+
+  wasm-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install wasm-bindgen-cli
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.114
+      - name: Build WASM artifacts
+        run: ./scripts/build-wasm.sh
+      - name: Install npm dependencies
+        working-directory: packages/okf-search-wasm
+        run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: packages/okf-search-wasm
+        run: npx playwright install chromium
+      - name: Check, knip, test, and pack
+        working-directory: packages/okf-search-wasm
+        run: |
+          npm run check
+          npm run knip
+          npm test
+          npm run pack:lib

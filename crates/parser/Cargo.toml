@@ -1,0 +1,22 @@
+[package]
+name = "okf-search-parser"
+description = "Pure-Rust OKF v0.2 document parser adapter (OKF-YAML frontmatter + pulldown-cmark GFM body)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+okf-search-core.workspace = true
+okf-search-types.workspace = true
+pulldown-cmark.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde.workspace = true
+serde_json.workspace = true

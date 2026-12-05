@@ -1,0 +1,31 @@
+[package]
+name = "okf-search-store"
+description = "Native persistent generation store and no-symlink filesystem bundle provider for okf-search."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+okf-search-core.workspace = true
+okf-search-types.workspace = true
+blake3.workspace = true
+fs4.workspace = true
+globset.workspace = true
+ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+okf-search-parser.workspace = true
+tempfile.workspace = true

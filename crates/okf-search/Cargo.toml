@@ -1,0 +1,31 @@
+[package]
+name = "okf-search"
+description = "Embeddable OKF v0.2 knowledge search library facade over hexagonal Rust ports."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["native-store"]
+native-store = ["dep:okf-search-store"]
+
+[dependencies]
+okf-search-core.workspace = true
+okf-search-parser.workspace = true
+okf-search-types.workspace = true
+okf-search-store = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

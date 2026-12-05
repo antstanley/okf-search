@@ -1,0 +1,50 @@
+[package]
+name = "okf-search-bench"
+description = "Criterion performance benchmark and accuracy evaluation harness for okf-search."
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "okf-eval"
+path = "src/bin/okf-eval.rs"
+
+[[bench]]
+name = "parse"
+harness = false
+
+[[bench]]
+name = "index_sync"
+harness = false
+
+[[bench]]
+name = "search"
+harness = false
+
+[[bench]]
+name = "snapshot_sharded"
+harness = false
+
+[[bench]]
+name = "storage_cli"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+okf-search.workspace = true
+okf-search-core.workspace = true
+okf-search-parser.workspace = true
+okf-search-types.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true

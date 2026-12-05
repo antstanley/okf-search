@@ -1,0 +1,24 @@
+[package]
+name = "okf-search-wasm"
+description = "WebAssembly wasm-bindgen adapter for okf-search (Node.js and Web browsers)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+okf-search-core.workspace = true
+okf-search-parser.workspace = true
+okf-search-types.workspace = true
+js-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasm-bindgen.workspace = true

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "name": "tree-sitter-okf-helpers",
+      "upstream": "https://github.com/antstanley/tree-sitter-okf",
+      "commit": "ca1ec0a7a47ea7c9927aa4e87f6a0070e253e3d7",
+      "license": "MIT",
+      "files": {
+        "tree-sitter-okf/cases.json": {
+          "from": "test/helpers/cases.json",
+          "sha256": "125a9fa9265f46906d2bc8306fa362090e2eead0fe07e5425db431657bd07840"
+        }
+      }
+    },
+    {
+      "name": "open-knowledge-format-examples",
+      "upstream": "https://github.com/GoogleCloudPlatform/open-knowledge-format",
+      "commit": "ad30107c31c06aec8a7d5636e0d1058118604e6f",
+      "license": "Apache-2.0",
+      "lock_file": "tree-sitter-okf/bundles/LOCK.json"
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/types",
+    "crates/core",
+    "crates/parser",
+    "crates/store",
+    "crates/okf-search",
+    "crates/cli",
+    "crates/wasm",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/antstanley/okf-search"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+arithmetic_side_effects = "deny"
+integer_division = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+# Pedantic lints relaxed workspace-wide because domain types intentionally mirror
+# module names (e.g. `error::CoreError`) and Result-returning methods document
+# error semantics at the module/crate boundary rather than repeating `# Errors`.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+okf-search-types = { path = "crates/types", version = "0.1.0" }
+okf-search-core = { path = "crates/core", version = "0.1.0" }
+okf-search-parser = { path = "crates/parser", version = "0.1.0" }
+okf-search-store = { path = "crates/store", version = "0.1.0" }
+okf-search = { path = "crates/okf-search", version = "0.1.0" }
+
+blake3 = { version = "1.8", default-features = false, features = ["std"] }
+clap = { version = "4.6", features = ["derive"] }
+criterion = { version = "0.8", features = ["html_reports"] }
+fs4 = "0.13"
+globset = "0.4"
+ignore = "0.4"
+js-sys = "0.3"
+jsonschema = "0.46"
+lz4_flex = { version = "0.13", default-features = false, features = ["safe-encode", "safe-decode"] }
+miniz_oxide = "0.8"
+proptest = "1.11"
+pulldown-cmark = { version = "0.13", default-features = false }
+rustix = { version = "1.1", features = ["fs"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wasm-bindgen = "=0.2.114"
+zstd = "0.13"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
