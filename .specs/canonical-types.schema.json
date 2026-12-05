@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://okf-search.dev/schemas/canonical-types.schema.json",
+  "title": "okf-search shared canonical types",
+  "description": "Repo-wide shared primitive and envelope shapes referenced by per-package schemas across Rust, CLI, and TypeScript/WASM boundaries.",
+  "$defs": {
+    "NonEmptyString": {
+      "description": "UTF-8 string containing at least one non-whitespace character.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "Timestamp": {
+      "description": "Offset-bearing ISO 8601 / RFC 3339 timestamp (UTC Z or explicit ±hh:mm offset).",
+      "type": "string",
+      "format": "date-time"
+    },
+    "ContentHash": {
+      "description": "Algorithm-qualified content hash string, formatted as '<alg>:<hex>' (initially blake3 with 64 lowercase hex characters).",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*:[0-9a-f]{64}$"
+    },
+    "BundleKey": {
+      "description": "Caller-assigned stable namespace key for a registered OKF bundle.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "RelativePath": {
+      "description": "Normalized POSIX-style bundle-relative path without leading slash, NUL bytes, or '..' segments.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\u0000).+$"
+    },
+    "Bytes": {
+      "description": "Non-negative byte count.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "Milliseconds": {
+      "description": "Non-negative elapsed duration in milliseconds.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "LineSpan": {
+      "description": "Inclusive one-based display line interval [start_line, end_line] within a captured document.",
+      "type": "object",
+      "required": ["start_line", "end_line"],
+      "additionalProperties": false,
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "SourceSpan": {
+      "description": "Combined half-open UTF-8 byte range and one-based inclusive line range for one source slice.",
+      "type": "object",
+      "required": ["byte_start", "byte_end", "start_line", "end_line"],
+      "additionalProperties": false,
+      "properties": {
+        "byte_start": { "type": "integer", "minimum": 0 },
+        "byte_end": { "type": "integer", "minimum": 0 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "TruncationKind": {
+      "description": "Category of a resource or work cap that omitted items or work.",
+      "type": "string",
+      "enum": [
+        "bytes",
+        "results",
+        "candidates",
+        "postings",
+        "dictionary_entries",
+        "nodes",
+        "edges",
+        "returned_edges",
+        "occurrences",
+        "source_files",
+        "source_bytes",
+        "context_windows",
+        "walk_entries",
+        "positional_bytes",
+        "positional_tokens",
+        "positional_witnesses",
+        "metadata_values",
+        "diagnostics",
+        "source_regions"
+      ]
+    },
+    "Truncation": {
+      "description": "Explicit notice emitted whenever a cap omits items, evidence, or work.",
+      "type": "object",
+      "required": ["kind", "limit", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/TruncationKind" },
+        "limit": { "type": "integer", "minimum": 0 },
+        "omitted": { "type": "integer", "minimum": 1 },
+        "message": { "$ref": "#/$defs/NonEmptyString" }
+      }
+    },
+    "ErrorCode": {
+      "description": "Stable machine-readable error code shared across Rust, CLI JSON, and WASM/TypeScript boundaries.",
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "invalid_config",
+        "ambiguous_entity",
+        "not_found",
+        "not_indexed",
+        "incompatible_index",
+        "source_unavailable",
+        "source_mismatch",
+        "corrupt_store",
+        "corrupt_snapshot",
+        "cancelled",
+        "deadline_exceeded",
+        "result_budget_exceeded",
+        "incomplete_maintenance",
+        "indeterminate_commit",
+        "read_only",
+        "io_error"
+      ]
+    },
+    "ErrorEnvelope": {
+      "description": "Structured error payload returned across CLI JSON and WASM/TypeScript boundaries.",
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "$ref": "#/$defs/NonEmptyString" },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}
