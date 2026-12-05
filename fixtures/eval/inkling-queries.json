@@ -1,0 +1,222 @@
+[
+  {
+    "query_id": "nav-01-concept-key-pagedattention",
+    "corpus_revision": "e03c136c76dc",
+    "family": "exact_nav",
+    "split": "dev",
+    "request": { "by": "concept_key", "value": "notes/papers/pagedattention" },
+    "expected_paths": ["notes/papers/pagedattention.md"]
+  },
+  {
+    "query_id": "nav-02-title-kivi",
+    "corpus_revision": "e03c136c76dc",
+    "family": "exact_nav",
+    "split": "dev",
+    "request": { "by": "title", "value": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache" },
+    "expected_paths": ["notes/quantization/kivi.md"]
+  },
+  {
+    "query_id": "nav-03-resource-attention",
+    "corpus_revision": "e03c136c76dc",
+    "family": "exact_nav",
+    "split": "dev",
+    "request": { "by": "resource", "value": "https://arxiv.org/pdf/1706.03762v7" },
+    "expected_paths": ["notes/expanded/W2626778328.md"]
+  },
+  {
+    "query_id": "nav-04-duplicate-title-relu",
+    "corpus_revision": "e03c136c76dc",
+    "family": "exact_nav",
+    "split": "held_out",
+    "request": { "by": "title", "value": "Deep Learning using Rectified Linear Units (ReLU)" },
+    "expected_paths": [
+      "notes/expanded/W2792643794.md",
+      "notes/expanded/W2792643794-e609152ecb09.md"
+    ]
+  },
+  {
+    "query_id": "nav-05-path-article-inkling-ikv",
+    "corpus_revision": "e03c136c76dc",
+    "family": "exact_nav",
+    "split": "held_out",
+    "request": { "by": "path", "value": "notes/article/inkling-ikv.md" },
+    "expected_paths": ["notes/article/inkling-ikv.md"]
+  },
+  {
+    "query_id": "para-01-virtual-memory-kv-serving",
+    "corpus_revision": "e03c136c76dc",
+    "family": "paraphrase_discovery",
+    "split": "dev",
+    "request": { "query": "virtual memory logical token blocks vLLM serving" },
+    "expected_paths": ["notes/papers/pagedattention.md"]
+  },
+  {
+    "query_id": "para-02-asymmetric-2bit-channel-token-kv",
+    "corpus_revision": "e03c136c76dc",
+    "family": "paraphrase_discovery",
+    "split": "dev",
+    "request": { "query": "asymmetric 2bit KV cache quantization keys by channel values by token" },
+    "expected_paths": ["notes/quantization/kivi.md"]
+  },
+  {
+    "query_id": "para-03-walsh-hadamard-sparse-paging-cartridges",
+    "corpus_revision": "e03c136c76dc",
+    "family": "paraphrase_discovery",
+    "split": "dev",
+    "request": { "query": "file-level KV cache cartridges Walsh-Hadamard rotation sparse paging" },
+    "expected_paths": ["notes/article/inkling-ikv.md"]
+  },
+  {
+    "query_id": "para-04-transformer-stacked-self-attention",
+    "corpus_revision": "e03c136c76dc",
+    "family": "paraphrase_discovery",
+    "split": "held_out",
+    "request": { "query": "stacked self-attention dispensing with recurrence convolution WMT 2014" },
+    "expected_paths": ["notes/expanded/W2626778328.md"]
+  },
+  {
+    "query_id": "para-05-companion-cartridge-harness-erisinky",
+    "corpus_revision": "e03c136c76dc",
+    "family": "paraphrase_discovery",
+    "split": "held_out",
+    "request": { "query": "companion cartridge format local document harness erisinky" },
+    "expected_paths": ["notes/github/inkling-ikv.md"]
+  },
+  {
+    "query_id": "evid-01-wmt-bleu-claim-attribution",
+    "corpus_revision": "e03c136c76dc",
+    "family": "section_and_evidence",
+    "split": "dev",
+    "request": { "query": "Transformer scored 28.4 BLEU English-to-German 41.8 BLEU English-to-French", "detail": "evidence" },
+    "expected_paths": ["notes/expanded/W2626778328.md"],
+    "required_spans": [{ "start_line": 36, "end_line": 36 }],
+    "expected_source_ids": ["finding-2"]
+  },
+  {
+    "query_id": "evid-02-wsj-constituency-parsing",
+    "corpus_revision": "e03c136c76dc",
+    "family": "section_and_evidence",
+    "split": "dev",
+    "request": { "query": "WSJ Section 23 constituency parsing 91.3 F1 92.7 F1", "detail": "evidence" },
+    "expected_paths": ["notes/expanded/W2626778328.md"],
+    "required_spans": [{ "start_line": 40, "end_line": 40 }],
+    "expected_source_ids": ["finding-6"]
+  },
+  {
+    "query_id": "evid-03-kernel-ntfs3-erofs-segment",
+    "corpus_revision": "e03c136c76dc",
+    "family": "section_and_evidence",
+    "split": "dev",
+    "request": { "query": "NTFS3 filesystem label ioctl return -EROFS read-only mounts", "detail": "evidence" },
+    "expected_paths": ["notes/web/sol/source-bbc76866b234f6fa.md"],
+    "required_spans": [{ "start_line": 13, "end_line": 13 }]
+  },
+  {
+    "query_id": "evid-04-inverse-square-root-scaling",
+    "corpus_revision": "e03c136c76dc",
+    "family": "section_and_evidence",
+    "split": "held_out",
+    "request": { "query": "scale dot products inverse square root key dimension softmax gradients", "detail": "evidence" },
+    "expected_paths": ["notes/expanded/W2626778328.md"],
+    "required_spans": [{ "start_line": 37, "end_line": 37 }],
+    "expected_source_ids": ["finding-3"]
+  },
+  {
+    "query_id": "evid-05-fashion-mnist-relu-f1",
+    "corpus_revision": "e03c136c76dc",
+    "family": "section_and_evidence",
+    "split": "held_out",
+    "request": { "query": "Agarap Fashion-MNIST convolutional models F1 score 0.86", "detail": "evidence" },
+    "expected_paths": ["notes/expanded/W2792643794-e609152ecb09.md"],
+    "required_spans": [{ "start_line": 29, "end_line": 29 }]
+  },
+  {
+    "query_id": "pos-01-phrase-28-4-bleu",
+    "corpus_revision": "e03c136c76dc",
+    "family": "positional_literal",
+    "split": "dev",
+    "request": { "query": "28.4 BLEU", "intent": "phrase" },
+    "expected_paths": ["notes/expanded/W2626778328.md"]
+  },
+  {
+    "query_id": "pos-02-literal-erofs",
+    "corpus_revision": "e03c136c76dc",
+    "family": "positional_literal",
+    "split": "dev",
+    "request": { "query": "-EROFS", "intent": "literal" },
+    "expected_paths": ["notes/web/sol/source-bbc76866b234f6fa.md"]
+  },
+  {
+    "query_id": "pos-03-literal-source-sha256",
+    "corpus_revision": "e03c136c76dc",
+    "family": "positional_literal",
+    "split": "dev",
+    "request": { "query": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697", "intent": "literal" },
+    "expected_paths": ["notes/expanded/W2626778328.md"]
+  },
+  {
+    "query_id": "pos-04-near-kv-cartridge-walsh",
+    "corpus_revision": "e03c136c76dc",
+    "family": "positional_literal",
+    "split": "held_out",
+    "request": { "query": "pages Walsh–Hadamard quantization", "intent": "near", "options": { "near_window": 8 } },
+    "expected_paths": ["notes/article/inkling-ikv.md"]
+  },
+  {
+    "query_id": "graph-01-github-links-article",
+    "corpus_revision": "e03c136c76dc",
+    "family": "graph_and_attribution",
+    "split": "dev",
+    "request": { "query": "sparse paging cartridge experiments", "options": { "relation_context": "links" } },
+    "expected_paths": ["notes/github/inkling-ikv.md", "notes/article/inkling-ikv.md"]
+  },
+  {
+    "query_id": "graph-02-pagedattention-citation-trail",
+    "corpus_revision": "e03c136c76dc",
+    "family": "graph_and_attribution",
+    "split": "held_out",
+    "request": { "query": "PagedAttention logical token blocks", "options": { "relation_context": "citations" } },
+    "expected_paths": ["notes/papers/pagedattention.md"]
+  },
+  {
+    "query_id": "neg-01-absent-topic-quantum-bakery",
+    "corpus_revision": "e03c136c76dc",
+    "family": "negative_and_filtered",
+    "split": "dev",
+    "request": { "query": "xylophone_sourdough_teleporter_zxq99", "intent": "literal" },
+    "expected_paths": []
+  },
+  {
+    "query_id": "neg-02-filtered-type-research-paper-kivi",
+    "corpus_revision": "e03c136c76dc",
+    "family": "negative_and_filtered",
+    "split": "dev",
+    "request": {
+      "query": "KIVI quantization",
+      "filters": { "concept_types": ["Research Paper"] }
+    },
+    "expected_paths": ["notes/quantization/kivi.md"]
+  },
+  {
+    "query_id": "neg-03-filtered-tag-mismatch-empty",
+    "corpus_revision": "e03c136c76dc",
+    "family": "negative_and_filtered",
+    "split": "held_out",
+    "request": {
+      "query": "PagedAttention",
+      "filters": { "tags_all": ["nonexistent-tag-xyz"] }
+    },
+    "expected_paths": []
+  },
+  {
+    "query_id": "neg-04-filtered-path-glob-quantization",
+    "corpus_revision": "e03c136c76dc",
+    "family": "negative_and_filtered",
+    "split": "held_out",
+    "request": {
+      "query": "KV cache",
+      "filters": { "path_glob": "notes/quantization/*.md" }
+    },
+    "expected_paths": ["notes/quantization/kivi.md"]
+  }
+]

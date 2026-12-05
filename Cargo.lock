@@ -1279,6 +1279,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "criterion",
+ "jsonschema",
  "okf-search",
  "okf-search-core",
  "okf-search-parser",
