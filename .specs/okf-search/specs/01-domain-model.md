@@ -136,7 +136,7 @@ Carries: `id`, `document_id`, `label`, `span`, `matched_source_id` (optional `sr
 Occurrences and aggregated edges stay strictly separate so repeated links or citations preserve every source coordinate while graph traversal operates on deduplicated adjacency.
 
 - `ReferenceOccurrence` carries `id` (`OccurrenceId`), `document_id`, `owner_id` (innermost `sec_`, `con_`, `doc_`, or `fn_`), `source_hash`, `span`, `kind` (`OccurrenceKind`: `links_to`, `cites`, `field_ref`), optional `field_role` (`FieldRole`: `computation`, `executor`, `attester`, `source_resource`), `raw_destination`, `decoded_path`, optional `query`, optional `fragment`, optional `footnote_label`, and `resolution` (`TargetResolution` with `state`: `TargetState`, `method`: `ResolutionMethod`, optional `target_id`, optional `target_path`).
-- `RelationEdge` carries `id` (`EdgeId`), `from_id`, `kind` (`RelationKind`: `contains`, `links_to`, `cites`, `field_ref`), optional `field_role`, `target_state`, optional `to_id`, `to_display`, and `occurrence_count`.
+- `RelationEdge` carries `id` (`EdgeId`), `from_id`, `kind` (`RelationKind`: `contains`, `links_to`, `cites`, `field_ref`), optional `field_role`, `target_state`, optional `to_id`, `to_display` (resolved entity title/path when resolved, or raw authored destination string when unresolved), and `occurrence_count`.
 
 ### SourceRegion
 
@@ -237,9 +237,10 @@ malformed/empty -> invalid                                unparseable date  -> u
 
 - *Opaque entity IDs.* **Typed prefix plus 128-bit domain-separated BLAKE3 hex (`con_<32hex>`).** Delimiter concatenation (like `concept:Title>section:Heading`) breaks when titles or paths contain separators and couples concept identity to mutable titles; length-prefixed hashing guarantees uniqueness and keeps concept IDs invariant across title edits.
 - *Separate occurrences and edges.* **Store `ReferenceOccurrence` per syntax site and aggregate `RelationEdge` for traversal.** Deduping at extraction time loses repeated citation spans and footnote join provenance; keeping both lets graph traversal stay compact while evidence assembly proves exact claim locations.
-- *Preserved non-local sources.* **Model external URIs and scope descriptors as first-class `SourceDeclaration` entities.** Dropping non-path sources (as `graph-search` currently does) breaks per-claim footnote joins for web standards and dataset scopes.
+- *Preserved non-local sources.* **Model external URIs and scope descriptors as first-class `SourceDeclaration` entities.** Dropping non-path sources breaks per-claim footnote joins for web standards, academic PDF page links, and dataset scopes.
+- *Section ID stability.* **Derive `SectionId` from `(bundle_key, relative_path, heading_ancestry, duplicate_ordinal)` without custom slug overrides.** Deterministic ancestry hashing avoids authoring extra anchor syntax in OKF documents while disambiguating repeated headings.
+- *Unresolved edge display.* **Echo the raw authored destination in `RelationEdge.to_display` for unresolved targets while keeping the normalized path on `ReferenceOccurrence.decoded_path`.** Preserving the authored string lets callers inspect exact broken link spellings while still exposing normalized resolution attempts on individual occurrences.
 
 **Open questions**
 
-- *Section anchor stability across heading edits.* Are heading-ancestry + duplicate-ordinal `sec_` IDs sufficient for callers, or should an explicit optional heading-slug override be considered later if consumers bookmark sections across heading renames?
-- *Unresolved target entity display.* When a broken link points to a missing path, should `RelationEdge.to_display` echo the normalized bundle-relative candidate path or the raw authored destination string?
+(None at this stage.)

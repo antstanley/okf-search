@@ -101,7 +101,7 @@ Frontmatter obeys the normative OKF-YAML subset pinned by `tree-sitter-okf` (`do
   └───────────────────┘
 ```
 
-- **Sections:** Both ATX headings (stripping optional trailing `#` runs preceded by whitespace) and Setext headings build a strict nested `Section` tree under the owning `Concept` or reserved `DocumentRecord`. Empty headings emit a diagnostic and produce no section. Heading display text strips emphasis/code markers, link destinations, footnote markers, and HTML tags while decoding backslash escapes and HTML entities.
+- **Sections:** Powered by `pulldown-cmark` (CommonMark + GFM tables and footnotes with exact UTF-8 byte offsets), both ATX headings (stripping optional trailing `#` runs preceded by whitespace) and Setext headings build a strict nested `Section` tree under the owning `Concept` or reserved `DocumentRecord`. Empty headings emit a diagnostic and produce no section. Heading display text strips emphasis/code markers, link destinations, footnote markers, and HTML tags while decoding backslash escapes and HTML entities.
 - **Source regions:** Body text is partitioned along section boundaries, GFM table boundaries (capturing the table header span), and fenced/indented code-block boundaries into bounded retrieval windows (`SOURCE_UNIT_LINES_MAX`).
 - **Links and exclusions:** Inline links, full/collapsed/shortcut reference links, and inline/reference images emit `links_to` `ReferenceOccurrence` records owned by their innermost section, concept, document, or footnote definition. Links inside fenced code blocks, indented code blocks, inline code spans, and raw HTML blocks are ignored. Reference link labels normalize per CommonMark (trim, collapse internal whitespace, Unicode case-fold).
 - **Per-claim attribution:** Every `[^label]` footnote reference joins strictly against `sources[].id` using exact case-sensitive matching (never list index or footnote prose). If two `sources[]` entries declare the same `id`, the parser emits `duplicate-source-id` and refuses to join arbitrarily. Unresolved footnote labels and unused source declarations are retained explicitly. Links inside a `FootnoteDefinition` attach to the `fn_` record linked to every citing occurrence rather than only the first citing section.
@@ -145,7 +145,7 @@ Frontmatter obeys the normative OKF-YAML subset pinned by `tree-sitter-okf` (`do
 crates/parser/src/
 ├── lib.rs             OkfParser implementing core::ports::DocumentParser
 ├── frontmatter.rs     OKF-YAML scanner, value tree, scalar escapes, aliases
-├── markdown.rs        Pure-Rust GFM block/inline walker, headings, links, footnotes
+├── markdown.rs        pulldown-cmark GFM block/inline walker, headings, links, footnotes
 ├── metadata.rs        Trust tier, lifecycle, ISO 8601 staleness, computation extraction
 └── diagnostics.rs     OKF conformance checks and bounded diagnostic emission
 
@@ -166,9 +166,10 @@ crates/core/src/
 
 - *Malformed `verified` handling.* **Return `DeclaredTrustTier::Invalid` and `verification_metadata_valid = false` on empty or malformed `verified` blocks.** Treating malformed entries as `unverified` hides authoring bugs, while treating them as `machine_confirmed` fabricates trust; an explicit `invalid` state resolves the discrepancy noted between `graph-search` and `tree-sitter-okf` helpers.
 - *Footnote join policy.* **Exact case-sensitive match against `sources[].id` with no arbitrary duplicate join.** OKF §5.1 joins claims to source IDs explicitly; normalizing case or picking the first duplicate could silently attribute a claim to the wrong evidence source.
+- *Markdown parser substrate.* **Use `pulldown-cmark` paired with a dedicated pure-Rust OKF-YAML frontmatter scanner.** `pulldown-cmark` is pure Rust (`wasm32-unknown-unknown` clean), implements full CommonMark + GFM tables + footnotes with exact byte ranges, and avoids writing and fuzzing a custom CommonMark parser from scratch.
+- *Strict ISO 8601 `stale_after` default.* **Require offset-bearing ISO 8601 (`Z` or `±hh:mm`) by default per OKF v0.2, with date-only compatibility behind an explicit `lenient_dates` option.** Enforcing the specification default prevents host-timezone ambiguity while still letting callers opt into bare dates when needed.
 - *Symlink policy.* **Do not follow symlinks during enumeration or link resolution.** Following symlinks enables bundle-boundary escape and creates non-portable behavior relative to virtual/WASM bundles.
 
 **Open questions**
 
-- *Markdown parser substrate.* Should `crates/parser/src/markdown.rs` wrap `pulldown-cmark` (mature CommonMark/GFM compliance, pure Rust) or implement a minimal custom OKF Markdown scanner to minimize WASM binary size?
-- *Date-only `stale_after` default.* Should date-only values (`YYYY-MM-DD`) remain opt-in compatibility (OKF strict offset-bearing ISO 8601 default) or be accepted by default with a warning to match `tree-sitter-okf` host helpers?
+(None at this stage.)

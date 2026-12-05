@@ -12,7 +12,7 @@ This page specifies how `okf-search` builds, updates, mutates, persists, and sna
 2. Ingest documents either by walking local filesystems (`reindex` / `sync`) or through direct programmatic mutations (`upsert_document`, `remove_document`, `replace_bundle`), routing both through one projector.
 3. Perform proportional incremental repair using per-document positive and negative dependencies so unchanged documents are neither reparsed nor decoded unless their resolved targets change.
 4. Persist immutable, checksum-verified generations atomically on disk with reader leases and safe reclamation.
-5. Export and import self-contained portable binary snapshots (`Uint8Array` / `&[u8]`) across Native, CLI, Node.js, and Web runtimes.
+5. Export and import compressed single-file (`OSNP`) and hash-bucketed sharded (`OSNM`/`OSNS`) portable binary snapshots across Native, CLI, Node.js, and Web runtimes for fast parallel loading.
 
 This subsystem does **not** own: modifying source files inside registered bundles, running background file watchers, silent schema migrations across incompatible store versions, or network replication.
 
@@ -178,31 +178,63 @@ Pure-Rust store holding immutable `Arc`-shared generation snapshots in memory. A
 1. **Conformance oracle:** Every storage and incremental-repair test runs against both `MemoryStore` and `NativeStore` and asserts identical query answers.
 2. **WASM runtime store:** Powers `okf-search-wasm` in Node.js and Web browsers with zero OS dependencies.
 
-### Portable binary snapshot (`OSNP` v1 in `okf-search-core`)
+### Compressed portable snapshots: single-file (`OSNP`) and sharded (`OSNM`/`OSNS`)
 
-A single deterministic byte buffer (`Vec<u8>` in Rust, `Uint8Array` in JS/WASM) enabling index persistence in browsers (IndexedDB/OPFS/HTTP fetch), Node.js, and prebuilt CLI handoff:
+All portable snapshots compress payloads from day one using pure-Rust codecs so large corpora (such as `inkling-research-graph` at 23,818 files / 51.5 MiB raw Markdown) shrink to roughly 12–16 MiB over the wire with zero C dependencies:
+
+| Codec ID | Name (`SnapshotCompression`) | Implementation | Primary use |
+|---|---|---|---|
+| `0` | `none` | Uncompressed raw bytes | Debugging, differential golden tests |
+| `1` | `deflate` *(default)* | Pure-Rust RFC 1951 raw deflate (`miniz_oxide`, level 6) | Web transfer efficiency (~3.5–4.5x ratio) and native browser `DecompressionStream('deflate-raw')` compatibility |
+| `2` | `lz4` | Pure-Rust LZ4 block (`lz4_flex`) | Fastest local reload from Node.js disk or IndexedDB (~1+ GB/s decode) |
+
+#### Single-file snapshot (`OSNP` v1)
+
+A single deterministic byte buffer (`Vec<u8>` in Rust, `Uint8Array` in JS/WASM) for small/medium bundles, tests, and single-file exchange:
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ Header (16 bytes): magic "OKFSNP01" | format_ver u32 | flags u32     │
-├──────────────────────────────────────────────────────────────────────┤
-│ Section Directory: count u32 + [section_id u16, offset u64, len u64] │
-├──────────────────────────────────────────────────────────────────────┤
-│ 0x01 Metadata     VersionVector, BundleRegistration[], Summary       │
-│ 0x02 Documents    DocumentRecord[], Frontmatter[], Diagnostic[]      │
-│ 0x03 Graph        Concept[], Section[], Source[], Footnote[], Edges  │
-│ 0x04 Occurrences  ReferenceOccurrence[], DependencyRecord[]          │
-│ 0x05 Regions      SourceRegion[] (term/lexeme line maps, spans)      │
-│ 0x06 SourceText   Optional raw UTF-8 document bytes (flags bit 0)    │
-├──────────────────────────────────────────────────────────────────────┤
-│ Trailer (32 bytes): BLAKE3 digest over bytes [0 .. len - 32]         │
-└──────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Header (16 B): magic "OKFSNP01" | ver u32 | codec u8 | flags u24        │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Section Directory: count u32 + [id u16, offset u64, comp_len u64,       │
+│                                 raw_len u64, blake3[32]]                │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Compressed sections: 0x01 Metadata · 0x02 Documents · 0x03 Graph ·      │
+│   0x04 Occurrences · 0x05 Regions · 0x06 SourceText (flags bit 0)       │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Trailer (32 bytes): BLAKE3 digest over bytes [0 .. len - 32]            │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Self-contained mode (`flags & 1`):** Embeds raw UTF-8 source text for every indexed document (default for WASM and `export --include-source`) so a browser loading only the snapshot can answer `phrase`, `near`, `literal`, `read`, and hash-verified excerpts without fetching individual `.md` files.
-- **Compact mode (`flags & 1 == 0`):** Omits raw source bytes; the host supplies a `SourceProvider` for `read`/excerpts, while `lookup`, `terms`, `relations`, `status`, and `diagnostics` run directly from the snapshot.
-- **Defensive decode:** Verifies minimum length, magic bytes, `format_version`, trailing BLAKE3 checksum, section bounds, non-overlapping offsets, and `SNAPSHOT_BYTES_MAX` / record count ceilings before allocating collections. Invalid bytes return `corrupt_snapshot`; unsupported versions return `incompatible_index`.
-- **Incremental continuity:** Importing a snapshot hydrates `DependencyRecord` and `DocumentFacts` tables so subsequent `upsert_document` / `remove_document` calls incrementally update the imported index without rebuilding untouched documents.
+#### Sharded snapshot (`OSNM` v1 manifest + `.osns` shards) for parallel Web loads
+
+For large corpora loaded over HTTP/2/3, CDN caches, or IndexedDB, `export_sharded_snapshot` emits one tiny manifest (`manifest.osnm`) plus content-addressed, independently compressed shard files (`<role>-<bucket>-<blake3_16>.osns`, each framed with `OKFSNS01` header + codec + `raw_len` + compressed payload + 32-byte BLAKE3 trailer):
+
+```
+<export_dir>/
+├── manifest.osnm                      ShardManifest JSON (~10–40 KiB):
+│                                      format_ver, codec, shard_count (power of 2),
+│                                      VersionVector, bundles, counts, coverage,
+│                                      ShardDescriptor[] (id, role, bucket, file,
+│                                      blake3, compressed_bytes, raw_bytes, docs)
+├── meta-00-<hash16>.osns ...          Role `meta`: Documents, Frontmatter, Concepts,
+│                                      Sections, Sources, Footnotes, Edges, Occurrences
+├── regions-00-<hash16>.osns ...       Role `regions`: SourceRegion term/lexeme windows
+├── deps-00-<hash16>.osns ...          Role `deps` (optional): DependencyRecords for mutation
+└── source-00-<hash16>.osns ...        Role `source` (optional): raw UTF-8 document bytes
+```
+
+Sharding invariants and parallel loading stages:
+
+- **Deterministic hash-bucket partitioning:** Each document maps to `bucket = u64_le(BLAKE3(bundle_key || 0x00 || relative_path)[0..8]) % shard_count`, where `shard_count` is a power of two (`1, 2, 4, 8, 16, 32, 64, 128, 256`) chosen to target `SHARD_TARGET_RAW_BYTES` (2 MiB raw / ~400–600 KiB compressed per shard). Adding or editing one document mutates **one bucket**; all untouched shards retain identical BLAKE3 hashes for immutable HTTP/CDN and Service Worker Cache API reuse.
+- **Parallel fetch and off-main-thread decompression:** Every `.osns` shard verifies and decompresses independently, enabling concurrent HTTP fetches (`SHARD_CONCURRENCY_DEFAULT = 6`) and parallel browser decompression via `DecompressionStream('deflate-raw')` or a Web Worker pool before handing verified frames to `load_shard()`.
+- **Three-stage progressive readiness (by `ShardRole`):**
+  1. **Stage 1 (`meta`):** Load `manifest.osnm` + `meta-*` shards. `lookup`, `relations`, `status`, `diagnostics`, and metadata-only `search` become interactive immediately.
+  2. **Stage 2 (`regions`):** Parallel-load `regions-*` shards. Full ranked body search activates.
+  3. **Stage 3 (`source`):** Parallel-load `source-*` shards OR fetch individual `source-<bucket>` shards **lazily on demand** by O(1) bucket hash when assembling excerpts or answering `read`, avoiding upfront download of full raw text on Web.
+- **Partial-load honesty:** Querying a sharded index before `regions` or `source` shards are loaded never masquerades as zero matches; `ResultContext.shard_state` reports loaded vs unloaded shard roles and emits a `Truncation` (or returns `source_unavailable` on `read`/`phrase`/`near`/`literal` when no on-demand loader is attached).
+- **Defensive decode:** Both `OSNP` and `OSNS` verify magic bytes, format version, codec tag, trailing BLAKE3 checksum, declared `raw_len <= SHARD_DECOMPRESSED_BYTES_MAX`, and section bounds **before** decompressing or allocating. Corruption returns `corrupt_snapshot`; version mismatch returns `incompatible_index`.
+- **Incremental continuity:** Loading `deps` shards (or a complete `OSNP` snapshot) hydrates `DependencyRecord` and `DocumentFacts` so subsequent `upsert_document` / `remove_document` calls incrementally update the imported index without rebuilding untouched documents.
 
 ---
 
@@ -233,7 +265,8 @@ crates/core/src/
 ├── projector.rs       Shared pipeline for reindex, sync, and direct mutations
 ├── dependencies.rs    DependencyRecord, positive/negative invalidation graph
 ├── memory_store.rs    Pure-Rust MemoryStore oracle and WASM runtime store
-└── snapshot.rs        OSNP v1 deterministic encoder, verifier, and decoder
+├── snapshot.rs        OSNP v1 single-file compressed encoder, verifier, and decoder
+└── sharded.rs         OSNM v1 manifest + hash-bucketed OSNS shard codec and progressive loader
 
 crates/store/src/
 ├── lib.rs             NativeStore + FsSourceProvider exports
@@ -256,10 +289,10 @@ crates/store/src/
 **Decisions**
 
 - *Unified projector for filesystem and direct mutations.* **Route `sync`, `upsert_document`, and `remove_document` through the same `Projector` and `DependencyRecord` repair engine.** Sharing one mutation path guarantees that WASM in-memory edits maintain identical resolution, diagnostics, and incremental semantics to native CLI syncs.
-- *Optional embedded source text in `OSNP` snapshots.* **Support both self-contained (`include_source = true`, WASM default) and metadata-only snapshots via a header flag.** Browsers need hash-verified excerpts and phrase/literal search from a single downloaded snapshot blob, while disk-backed hosts with large corpora can avoid duplicating source bytes.
-- *No persisted inverted postings in `OSNP` v1.* **Store `SourceRegion` term maps and rebuild in-memory `MetadataIndex` / `BodyIndex` lazily on first ranked query.** This keeps the snapshot compact, deterministic, and independent of query-time ranker changes while keeping exact lookups instant.
+- *Day-one compression with pure-Rust `miniz_oxide` deflate default and `lz4_flex` opt-in.* **Compress every portable `OSNP` snapshot and `OSNS` shard by default using pure-Rust RFC 1951 deflate.** Large real-world corpora like `inkling-research-graph` (51.5 MiB raw Markdown) require 3.5–4.5x compression for practical web delivery while keeping pure-Rust WASM portability and native browser `DecompressionStream('deflate-raw')` interop.
+- *Hash-bucketed sharding (`OSNM` + `OSNS`) over sorted-range sharding.* **Partition documents by `BLAKE3(bundle_key, relative_path) % power_of_two_shards` across `meta`, `regions`, `deps`, and `source` roles.** Sorted-range sharding cascades boundary shifts across every trailing shard on a single insert, whereas hash-bucketing localizes updates to one shard for immutable CDN/Service Worker caching and enables O(1) on-demand `source` shard fetches.
+- *Lazy in-memory lexical postings.* **Rebuild `MetadataIndex` and `BodyIndex` from `SourceRegion` packs lazily rather than persisting inverted postings initially.** This keeps native packs and portable snapshots smaller and decoupled from ranker changes; `inkling-research-graph` Criterion benchmarks (`08-benchmark-and-evaluation.md`) verify whether persisted postings are ever needed.
 
 **Open questions**
 
-- *Snapshot compression flag.* Should `OSNP` v1 allocate a bit in `flags` for pure-Rust compression (`lz4_flex` or `miniz_oxide`) now, or ship uncompressed only and measure browser transfer size on realistic OKF corpora first?
-- *Native lexical-index persistence.* If Criterion benchmarks on 10,000-concept corpora show cold first-ranked CLI query latency dominated by building `BodyIndex` from `SourceRegion` packs, should a later change spec add persisted posting packs?
+- *Persisted native lexical posting packs.* If Criterion benchmarks on the 23,818-document `inkling-research-graph` corpus show cold one-shot CLI query latency dominated by building `BodyIndex` from `SourceRegion` packs, should a follow-up change spec add persisted posting packs?

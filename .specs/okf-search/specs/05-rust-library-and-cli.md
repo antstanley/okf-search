@@ -74,8 +74,12 @@ impl KnowledgeIndex {
     ) -> Result<MutationReport>;
     pub fn apply_batch(&mut self, ops: Vec<MutationOp>) -> Result<MutationReport>;
 
-    // Portable snapshot export & query handle.
+    // Compressed single-file (OSNP) and sharded (OSNM/OSNS) snapshot export & query handle.
     pub fn export_snapshot(&self, options: SnapshotOptions) -> Result<Vec<u8>>;
+    pub fn export_sharded_snapshot(
+        &self,
+        options: ShardedSnapshotOptions,
+    ) -> Result<ShardedSnapshotBundle>;
     pub fn search(&self) -> SearchService<'_>;
 }
 
@@ -85,8 +89,11 @@ pub struct MemoryIndex { /* Send, !Sync */ }
 impl MemoryIndex {
     pub fn new() -> Self;
     pub fn from_snapshot(snapshot_bytes: &[u8]) -> Result<Self>;
+    pub fn from_shard_manifest(manifest_bytes: &[u8]) -> Result<Self>;
+    pub fn load_shard(&mut self, shard_bytes: &[u8]) -> Result<ShardLoadState>;
+    pub fn shard_bucket_for(&self, bundle: &BundleKey, path: &RelativePath) -> Option<u32>;
     // Same register_bundle, unregister_bundle, upsert_*, remove_*, replace_bundle,
-    // apply_batch, export_snapshot, and search(&self) -> SearchService<'_> methods.
+    // apply_batch, export_snapshot, export_sharded_snapshot, and search(&self) methods.
 }
 ```
 
@@ -149,14 +156,14 @@ The binary installs as `okf-search`. It mirrors the library surface with one sub
 | `okf-search sync` | `sync()` | Incremental proportional reconcile |
 | `okf-search upsert --bundle <K> --path <P> (--file <F> \| --stdin)` | `upsert_document()` | Inserts or updates one document directly in the store or snapshot |
 | `okf-search remove --bundle <K> --path <P>` | `remove_document()` | Removes one document and repairs incoming dependents |
-| `okf-search export --output <FILE> [--include-source \| --no-source]` | `export_snapshot()` | Writes portable `OSNP` v1 snapshot (`--include-source` default `true`) |
-| `okf-search import --input <FILE>` | `from_snapshot()` | Hydrates a native disk store from an `OSNP` snapshot |
+| `okf-search export --output <FILE\|DIR> [--format single\|sharded] [--compression deflate\|lz4\|none] [--include-source \| --no-source]` | `export_snapshot()` / `export_sharded_snapshot()` | Writes compressed `OSNP` single-file or `OSNM`/`OSNS` sharded directory (`deflate` + `--include-source` default) |
+| `okf-search import --input <FILE\|DIR>` | `from_snapshot()` / sharded load | Hydrates a native disk store from a single `.osnp` file or sharded `manifest.osnm` directory |
 | `okf-search status` | `status()` | Generation ID, versions, counts, coverage, staleness |
 | `okf-search diagnostics [--severity ...] [--code ...] [--limit N]` | `diagnostics()` | Bounded conformance, metadata, and link/citation findings |
 | `okf-search lookup <VALUE> [--by id\|key\|path\|title\|resource\|prefix]` | `lookup()` | Exact or prefix lookup; returns choices on ambiguity |
 | `okf-search search <QUERY> [--intent ...] [--granularity ...] [--detail compact\|evidence] [--relation-context ...] [--explain] [filters]` | `search()` | Ranked/positional/literal search; CLI defaults `--detail compact` (library defaults `evidence`) |
 | `okf-search relations <ENTITY_ID> [--direction out\|in\|both] [--kind ...] [--depth 1..4]` | `relations()` | Directed authored graph traversal |
-| `okf-search read <TARGET> [--lines START..END] [--context N]` | `read()` | Hash-verified original source slice |
+| `okf-search read <ENTITY_ID \| BUNDLE:PATH> [--bundle K --path P] [--lines START..END] [--context N]` | `read()` | Hash-verified source slice; positional `<bundle>:<path>` shorthand alongside `EntityId` (explicit flags handle paths containing `:`) |
 
 ### JSON contract and exit codes
 
@@ -204,9 +211,10 @@ crates/cli/src/
 
 - *CLI `compact` vs library `evidence` detail default.* **CLI `search` defaults to `--detail compact` while the Rust library defaults to `DetailLevel::Evidence`.** Terminal users and shell-driving agents benefit from tighter compact payloads by default, while embedded Rust hosts receive full multi-region evidence unless opting into compact mode.
 - *Optional `native-store` feature on `okf-search`.* **Gate `okf-search-store` behind a default Cargo feature.** Pure-Rust or cross-compiled hosts embedding `MemoryIndex` and snapshots can link `okf-search` with `default-features = false` and avoid native filesystem and `zstd` dependencies.
-- *Direct `--snapshot` mode in CLI.* **Allow the CLI to create, mutate (`upsert`/`remove`), export, and query portable `OSNP` snapshots directly.** Developers can prebuild and inspect the exact artifact shipped to a Web browser or Node.js app from one terminal tool.
+- *Direct `--snapshot` and sharded export in CLI.* **Allow the CLI to create, mutate, query, and export both single-file `OSNP` and sharded `OSNM`/`OSNS` artifacts directly.** Developers can prebuild and inspect the exact compressed sharded directory shipped to a Web browser or Node.js app from one terminal tool.
+- *Positional `<bundle_key>:<relative_path>` shorthand in `okf-search read`.* **Accept positional `<bundle_key>:<relative_path>` alongside opaque `EntityId`, while keeping `--bundle` and `--path` flags for paths containing `:`.** Positional shorthand keeps common terminal reads terse without sacrificing unambiguous addressing for edge-case filenames.
+- *No shell completions command.* **Omit `okf-search completions` from the CLI surface.** Keeping the command set strictly scoped to indexing, snapshotting, and querying avoids unnecessary surface area.
 
 **Open questions**
 
-- *`read` target shorthand in CLI.* Should `okf-search read` accept `<bundle_key>:<relative_path>` as a convenience alias alongside opaque `EntityId` values, or require separate `--bundle` and `--path` flags to avoid colon ambiguity?
-- *Shell completions.* Should `okf-search completions <shell>` be included in the CLI command table or left out until the core query commands stabilize?
+(None at this stage.)

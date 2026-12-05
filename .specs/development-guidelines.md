@@ -17,13 +17,15 @@ The table below records the adopted toolchain baseline. None of these configurat
 | Rust | stable, pinned (edition 2024) | Adopted — not yet initialized | Pinned in `rust-toolchain.toml` with `wasm32-unknown-unknown` target |
 | rustfmt | default channel | Adopted — not yet initialized | `rustfmt.toml` (`edition = "2024"`, `max_width = 100`) |
 | clippy | default channel | Adopted — not yet initialized | `--all-targets --all-features -D warnings` with workspace Tiger-style lints |
-| Rust test runner | `cargo nextest` (fallback `cargo test`) | Adopted — not yet initialized | Unit, integration, conformance, and `proptest` suites |
-| Rust benchmarker | `criterion` | Adopted — not yet initialized | Sole sanctioned latency/performance measurement tool (dev-dependency only) |
-| WASM builder | `wasm-pack` or `wasm-bindgen-cli` | Adopted — not yet initialized | Builds `crates/wasm` for ESM Node.js and Web |
-| TypeScript | 5.x (strict mode) | Adopted — not yet initialized | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` |
-| Node.js | Current LTS | Adopted — not yet initialized | Runs TypeScript tests and Node WASM integration checks |
-| TS linter & formatter | `oxlint` / `oxfmt` (or Biome) | Adopted — tool choice open | Must run clean with warnings as errors |
-| TS test runner | `vitest` | Adopted — not yet initialized | Exercises Node.js and Web-compatible WASM wrapper behavior |
+| Rust test runner | `cargo-nextest` (+ `cargo test --doc`) | Adopted — not yet initialized | Standard runner for all Rust unit, integration, conformance, and `proptest` suites |
+| Rust benchmarker | `criterion` | Adopted — not yet initialized | Sole sanctioned latency/performance measurement tool (`crates/bench` + `benches/`) |
+| WASM builder | `wasm-pack` or `wasm-bindgen-cli` | Adopted — not yet initialized | Builds `crates/wasm` for pure-ESM Node.js and Web |
+| TypeScript | 5.x (strict mode, pure ESM) | Adopted — not yet initialized | `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` |
+| Node.js | 22 LTS | Adopted — not yet initialized | Runs Vite+ tooling, Node WASM tests, and Playwright browser tests |
+| TS unified toolchain | Vite+ (`vp`: Oxlint, Oxfmt, Vitest, Rolldown, `vp pack`) | Adopted — not yet initialized | Single `vite.config.ts` (`vp check`, `vp test`, `vp pack`) |
+| TS dead-code analyzer | `knip` (`knip --strict`) | Adopted — not yet initialized | Enforces zero unused files, exports, or dependencies |
+| TS schema validator | `valibot` | Adopted — not yet initialized | Runtime boundary validation against `canonical-types.schema.json` |
+| TS browser test runner | Vitest Browser Mode (Playwright) | Adopted — not yet initialized | Runs via `vp test` against real browser WebAssembly execution |
 | Version control | `jj` (jujutsu) | Active (colocated Git backend) | Sole VCS front end on top of Git backend |
 | Coding style | Tiger Style | Adopted policy | Safety > performance > developer experience |
 
@@ -56,7 +58,7 @@ Validate at every boundary where data crosses from a place you do not control in
 | Boundary | What to validate | How |
 |---|---|---|
 | CLI flags / Rust direct struct input → core | Query byte lengths, term counts, limits, globs, bundle keys, paths | Revalidate all requests at execution time (including deserialized or directly constructed structs) |
-| JS / TS caller → WASM boundary | Argument shapes, option enums, UTF-8 text bounds, snapshot byte limits | Schema validation in `packages/okf-search` against `canonical-types.schema.json` plus defensive revalidation inside `crates/wasm` |
+| JS / TS caller → WASM boundary | Argument shapes, option enums, UTF-8 text bounds, snapshot/shard byte limits | `valibot` schema validation in `packages/okf-search-wasm` against `canonical-types.schema.json` plus defensive revalidation inside `crates/wasm` |
 | Adapter → core | Domain invariants, normalized paths, half-open UTF-8 byte spans | Assert preconditions at the top of every core function |
 | Core → adapter | Adapter contract (non-overlapping spans, valid hashes, bounded record counts) | Assert the shape of what the adapter returns |
 | Disk / snapshot read | Checksums, format versions, frame sizes, record offsets, counts, nesting | Verify BLAKE3 hashes and bounds before allocation or deserialization; pair every read check with its write site |
@@ -77,7 +79,7 @@ Validate at every boundary where data crosses from a place you do not control in
 
 - Use a small `invariant(condition, message)` helper that throws on a false condition, matching Rust `assert!`. A separate `assertNever(x: never)` enforces exhaustive `switch` over discriminated unions.
 - Maintain assertion density in non-trivial wrapper logic: validate preconditions on entry and postconditions on decoded WASM responses.
-- Validate all inbound JS options and decoded boundary objects with the chosen schema validator against `canonical-types.schema.json`. Never cast untrusted objects with `as Foo`.
+- Validate all inbound JS options and decoded boundary objects with `valibot` schemas matching `canonical-types.schema.json`. Never cast untrusted objects with `as Foo`.
 
 ### Errors are data, not exceptions
 
@@ -162,7 +164,7 @@ Reaching a limit is an **observable event**: emit a structured `Truncation` noti
 
 ### Testing
 
-- Run suites with `cargo nextest run --workspace` (or `cargo test --workspace` when `nextest` is absent).
+- Run all Rust test suites with `cargo nextest run --workspace` (plus `cargo test --doc --workspace` for doctests, which `nextest` does not execute).
 - **Test pyramid:**
   - In-module unit tests for pure parsing, resolution, scoring, and packing logic.
   - Integration and conformance tests in `tests/` verifying `core` against both `MemoryStore` and `NativeStore`, plus differential tests against pinned `tree-sitter-okf` fixtures.
@@ -184,13 +186,13 @@ Reaching a limit is an **observable event**: emit a structured `Truncation` noti
 
 ## TypeScript conventions
 
-Applies to `packages/okf-search` (the thin universal Node.js + Web wrapper over `okf-search-wasm`).
+Applies to `packages/okf-search-wasm` (the thin universal pure-ESM Node.js + Web wrapper published as `okf-search-wasm` on npm).
 
-### Formatting and linting
+### Formatting, linting, and dead-code analysis
 
-- The adopted TypeScript formatter owns layout and enforces 100-column line width.
-- The adopted TypeScript linter runs clean with warnings treated as errors.
-- `tsc --noEmit` passes cleanly under strict compiler settings.
+- Vite+ (`vp check`) owns formatting (`Oxfmt`, 100-column line width), linting (`Oxlint` with type-aware rules and warnings treated as errors), and TypeScript typechecking (`tsc --noEmit`).
+- `knip --strict` passes cleanly before commit with zero unused files, exports, or dependencies.
+- All configuration lives in `vite.config.ts` (Vite+), `tsconfig.json`, and `knip.json`.
 
 ### Code style
 
@@ -209,18 +211,18 @@ Applies to `packages/okf-search` (the thin universal Node.js + Web wrapper over 
 - `camelCase` for functions, methods, and variables; `PascalCase` for types, interfaces, and classes; `SCREAMING_SNAKE_CASE` for module-level constants.
 - **Units last in identifiers:** `responseBytesMax`, `sourceBytesMax`.
 - **Same-length paired names:** `source` / `target`, `before` / `after`.
-- **Wire field preservation.** JSON payload objects crossing the WASM boundary preserve canonical `snake_case` field names matching `canonical-types.schema.json` (or document any explicit camelCase mapping in one boundary codec).
+- **Wire field preservation.** JSON payload objects crossing the WASM boundary preserve canonical `snake_case` field names matching `canonical-types.schema.json` directly with zero key translation.
 
 ### Testing
 
-- Run TypeScript and WASM integration suites with `vitest` in both Node.js and browser-like ESM environments.
-- Test positive and negative space: valid snapshots, corrupted bytes, oversized inputs, disposed-handle use-after-free rejection, and Node vs Web initialization paths.
+- Run TypeScript and WASM integration suites via `vp test` (Vitest) covering both Node.js and **Vitest Browser Mode** (Playwright) for real browser WebAssembly, parallel sharded fetch, and Worker verification.
+- Test positive and negative space: valid single-file and sharded snapshots, corrupted bytes, truncated shards, oversized inputs, disposed-handle use-after-free rejection, and Node vs Web initialization paths.
 - Inject deterministic `as_of` timestamps into all staleness tests; zero wall-clock dependence.
 
 ### Documentation
 
-- Every public export in `packages/okf-search` carries JSDoc matching the canonical spec.
-- Entry modules (`src/index.ts`, `src/node.ts`) document environment requirements (Web vs Node.js) and lifecycle semantics.
+- Every public export in `packages/okf-search-wasm` carries JSDoc matching the canonical spec.
+- Entry modules (`src/index.ts`, `src/node.ts`) document environment requirements (Web vs Node.js), Worker/Service Worker wrapping guidance, and disposal semantics.
 
 ---
 
@@ -260,8 +262,8 @@ A change is done when:
 - Every new or touched non-trivial function carries at least two meaningful assertions and obeys the 70-line function bound.
 - Every new bound is declared as a named constant with units.
 - Domain or wire changes are reflected in `canonical-types.schema.json` and the affected spec pages.
-- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p okf-search-wasm -- -D warnings`, and the Rust test suite pass locally.
-- For TypeScript or WASM changes, `tsc --noEmit`, the TypeScript linter/formatter, and `vitest` pass locally.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p okf-search-wasm -- -D warnings`, `cargo nextest run --workspace`, and `cargo test --doc --workspace` pass locally.
+- For TypeScript or WASM changes, `vp check`, `knip --strict`, and `vp test` (Node.js + Vitest Browser Mode) pass locally.
 - The `jj` revision description states the *why* using Conventional Commits and notes any architectural impact.
 
 ---
@@ -270,19 +272,20 @@ A change is done when:
 
 **Assumptions**
 
-- Contributors have Rust stable (with `wasm32-unknown-unknown`), `jj`, and Node.js LTS installed locally.
+- Contributors have Rust stable (with `wasm32-unknown-unknown`), `cargo-nextest`, `jj`, Node.js 22 LTS, and Vite+ (`vp`) installed locally.
 - The repository operates `jj` colocated with a Git backend for hosting and CI integration.
 
 **Decisions**
 
-- *Coding style.* **Tiger Style.** Chosen to match `graph-search` and `nanus`, prioritizing safety and honest bounded behavior over permissive shortcuts.
-- *Languages.* **Rust (primary) and TypeScript (WASM wrapper).** Core, parser, native store, CLI, and WASM bindings are Rust; the thin universal Node.js + Web SDK is TypeScript.
+- *Coding style.* **Tiger Style.** Chosen to prioritize safety, explicit bounds, and honest failure reporting over permissive shortcuts.
+- *Languages.* **Rust (primary) and TypeScript (WASM wrapper).** Core, parser, native store, CLI, and WASM bindings are Rust; the thin universal Node.js + Web SDK (`okf-search-wasm`) is pure-ESM TypeScript.
 - *Version control.* **Jujutsu (`jj`) without duplicated git guidelines.** Adopted as the sole contributor workflow to prevent working-copy/index mismatches.
-- *Benchmarking discipline.* **Criterion only with isolated target directories per revision.** Carried forward from `graph-search` so performance claims are statistically grounded and immune to Cargo build-cache artifacts.
+- *Rust test runner.* **`cargo-nextest` for all Rust testing (plus `cargo test --doc` for doctests).** Process-per-test isolation and faster parallel runs improve feedback loops across large conformance and property suites.
+- *TypeScript stack.* **Vite+ (`vp`) plus `knip --strict` and `valibot`, with Vitest Browser Mode.** Consolidates Oxlint, Oxfmt, typecheck, Vitest, Rolldown, and library packaging under one configuration while catching dead exports and exercising real browser WebAssembly execution.
+- *Wire field casing.* **Canonical `snake_case` across Rust, CLI JSON, and TypeScript.** Eliminates translation layers and guarantees one-to-one parity with `canonical-types.schema.json`.
+- *CI matrix and local gate.* **GitHub Actions on `ubuntu-latest` and `macos-latest` (Rust stable + `wasm32-unknown-unknown`, `cargo-nextest`, Node 22 LTS, `vp check`, `knip --strict`, `vp test` with Playwright Browser Mode) plus a checked-in `scripts/pre-push` script.** Covers both Linux and Apple Silicon/macOS durability and browser WASM paths.
+- *Benchmarking discipline.* **Criterion only with isolated target directories per revision.** Ensures performance claims are statistically grounded and immune to Cargo build-cache artifacts.
 
 **Open questions**
 
-- *Pre-push hook and CI workflow.* No pre-push hook or GitHub Actions CI pipeline exists yet on this greenfield branch; which exact CI matrix (OS targets, Node LTS version, browser headless WASM runner such as Playwright or `wasm-bindgen-test`) should enforce the Definition of done?
-- *TypeScript linter and formatter.* Should the TypeScript package standardize on `oxlint` + `oxfmt` or `Biome` before bootstrap?
-- *Test runner default.* Should `cargo-nextest` be required in CI and local setup, or kept optional with `cargo test` as the baseline runner?
-- *Wire casing in TypeScript.* Should `packages/okf-search` expose canonical `snake_case` properties directly (zero-copy alignment with CLI JSON and `canonical-types.schema.json`) or map to `camelCase` at the TS boundary?
+- *Greenfield CI and hook bootstrap.* Neither `.github/workflows/ci.yml` nor `scripts/pre-push` exists yet on this pre-code branch — should both be created in the initial workspace-scaffolding commit before adding crate logic?

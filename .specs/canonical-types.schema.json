@@ -87,7 +87,8 @@
         "positional_witnesses",
         "metadata_values",
         "diagnostics",
-        "source_regions"
+        "source_regions",
+        "unloaded_shards"
       ]
     },
     "Truncation": {

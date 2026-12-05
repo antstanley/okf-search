@@ -59,7 +59,7 @@
         "max_document_bytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 16777216
+          "maximum": 33554432
         },
         "excludes": {
           "type": "array",
@@ -829,11 +829,115 @@
         }
       ]
     },
+    "SnapshotCompression": {
+      "type": "string",
+      "enum": ["none", "deflate", "lz4"]
+    },
     "SnapshotOptions": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "include_source_text": { "type": "boolean" }
+        "include_source_text": { "type": "boolean" },
+        "compression": { "$ref": "#/$defs/SnapshotCompression" }
+      }
+    },
+    "ShardRole": {
+      "type": "string",
+      "enum": ["meta", "regions", "deps", "source"]
+    },
+    "ShardDescriptor": {
+      "type": "object",
+      "required": [
+        "id",
+        "role",
+        "bucket",
+        "file",
+        "blake3",
+        "compressed_bytes",
+        "raw_bytes",
+        "document_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "role": { "$ref": "#/$defs/ShardRole" },
+        "bucket": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "file": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/RelativePath" },
+        "blake3": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/ContentHash" },
+        "compressed_bytes": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "raw_bytes": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "document_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ShardManifest": {
+      "type": "object",
+      "required": [
+        "format_version",
+        "compression",
+        "shard_count",
+        "versions",
+        "bundles",
+        "counts",
+        "coverage",
+        "shards"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "minimum": 1 },
+        "compression": { "$ref": "#/$defs/SnapshotCompression" },
+        "shard_count": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "versions": { "$ref": "#/$defs/VersionVector" },
+        "bundles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BundleRegistration" }
+        },
+        "counts": { "$ref": "#/$defs/StoreCounts" },
+        "coverage": { "$ref": "#/$defs/Coverage" },
+        "shards": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ShardDescriptor" }
+        }
+      }
+    },
+    "ShardLoadState": {
+      "type": "object",
+      "required": [
+        "total_shards",
+        "loaded_shards",
+        "loaded_roles",
+        "unloaded_roles",
+        "missing_shard_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "total_shards": { "type": "integer", "minimum": 0 },
+        "loaded_shards": { "type": "integer", "minimum": 0 },
+        "loaded_roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ShardRole" }
+        },
+        "unloaded_roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ShardRole" }
+        },
+        "missing_shard_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "ShardedSnapshotOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compression": { "$ref": "#/$defs/SnapshotCompression" },
+        "include_source_text": { "type": "boolean" },
+        "include_deps": { "type": "boolean" },
+        "target_shard_raw_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 16777216
+        }
       }
     },
     "SyncReport": {
@@ -990,6 +1094,12 @@
           "description": "Response-local deduplicated SourceDeclaration map keyed by stable local refs (s1, s2, ...).",
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/SourceDeclaration" }
+        },
+        "shard_state": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/ShardLoadState" }
+          ]
         }
       }
     },
@@ -1505,6 +1615,115 @@
             { "$ref": "#/$defs/SyncReport" }
           ]
         }
+      }
+    },
+    "EvalSplit": {
+      "type": "string",
+      "enum": ["dev", "held_out"]
+    },
+    "EvalFamily": {
+      "type": "string",
+      "enum": [
+        "exact_nav",
+        "paraphrase_discovery",
+        "section_and_evidence",
+        "positional_literal",
+        "graph_and_attribution",
+        "negative_and_filtered"
+      ]
+    },
+    "AccuracyQuery": {
+      "type": "object",
+      "required": ["query_id", "corpus_revision", "family", "split", "request"],
+      "additionalProperties": false,
+      "properties": {
+        "query_id": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "corpus_revision": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "family": { "$ref": "#/$defs/EvalFamily" },
+        "split": { "$ref": "#/$defs/EvalSplit" },
+        "request": {
+          "oneOf": [
+            { "$ref": "#/$defs/LookupRequest" },
+            { "$ref": "#/$defs/SearchRequest" },
+            { "$ref": "#/$defs/RelationsRequest" },
+            { "$ref": "#/$defs/ReadRequest" }
+          ]
+        },
+        "expected_paths": {
+          "type": "array",
+          "items": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/RelativePath" }
+        },
+        "expected_entity_ids": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EntityId" }
+        },
+        "required_spans": {
+          "type": "array",
+          "items": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/LineSpan" }
+        },
+        "expected_source_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "FamilyMetrics": {
+      "type": "object",
+      "required": [
+        "query_count",
+        "hit_at_1",
+        "hit_at_3",
+        "hit_at_8",
+        "mrr_at_10",
+        "ndcg_at_10",
+        "region_recall",
+        "attribution_precision",
+        "attribution_recall",
+        "duplicate_excerpt_bytes",
+        "mean_bytes_to_evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "query_count": { "type": "integer", "minimum": 0 },
+        "hit_at_1": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hit_at_3": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hit_at_8": { "type": "number", "minimum": 0, "maximum": 1 },
+        "mrr_at_10": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ndcg_at_10": { "type": "number", "minimum": 0, "maximum": 1 },
+        "region_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "attribution_precision": { "type": "number", "minimum": 0, "maximum": 1 },
+        "attribution_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "duplicate_excerpt_bytes": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "mean_bytes_to_evidence": { "type": "number", "minimum": 0 }
+      }
+    },
+    "AccuracyRunReport": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "corpus_name",
+        "corpus_revision",
+        "arm",
+        "split",
+        "versions",
+        "overall",
+        "by_family",
+        "elapsed_ms"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "type": "integer", "minimum": 1 },
+        "corpus_name": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "corpus_revision": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "arm": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "split": { "$ref": "#/$defs/EvalSplit" },
+        "versions": { "$ref": "#/$defs/VersionVector" },
+        "overall": { "$ref": "#/$defs/FamilyMetrics" },
+        "by_family": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/FamilyMetrics" }
+        },
+        "elapsed_ms": { "$ref": "https://okf-search.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds" }
       }
     }
   }

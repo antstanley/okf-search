@@ -21,7 +21,8 @@ The codebase uses **hexagonal architecture** (ports and adapters). All dependenc
 | Native Rust library facade (`okf-search`) | Composition root (library) | Wires native adapters behind core ports; exposes the embeddable in-process Rust API |
 | Local CLI binary (`okf-search-cli`) | Driving adapter (CLI) | Thin client over the Rust library facade; parses arguments, dispatches calls, renders text or JSON |
 | WASM bindings (`okf-search-wasm`) | Driving adapter (WASM) | Wires pure-Rust parser + in-memory/snapshot store behind core ports; exposes `wasm-bindgen` entry points |
-| Universal JS/TS package (`packages/okf-search`) | Driving adapter (Node.js + Web) | Thin typed TypeScript wrapper over the WASM binary; validates inputs at the JS boundary; supports ESM in Node.js and browsers |
+| Universal JS/TS package (`packages/okf-search-wasm`) | Driving adapter (Node.js + Web) | Thin typed TypeScript wrapper (`okf-search-wasm` on npm) over the WASM binary; validates inputs with `valibot`; pure ESM for Node.js and browsers |
+| Benchmark & accuracy harness (`crates/bench`) | Verification harness (dev-only) | Criterion performance suites and deterministic IR/attribution accuracy evaluator targeting real OKF corpora |
 
 Core logic never performs ambient I/O. Reading files, inspecting directory trees, persisting generations, compressing packs on disk, reading wall-clock time, and locking files happen exclusively inside driven adapters injected through core port traits.
 
@@ -45,22 +46,25 @@ okf-search/
 │   ├── store/                     okf-search-store: native persistent generation store + fs walker
 │   ├── okf-search/                okf-search: embeddable Rust library facade (the primary crate)
 │   ├── cli/                       okf-search-cli: thin local CLI binary (`okf-search`)
-│   └── wasm/                      okf-search-wasm: wasm-bindgen adapter crate
+│   ├── wasm/                      okf-search-wasm: wasm-bindgen adapter crate
+│   └── bench/                     okf-search-bench: Criterion performance + accuracy eval harness
 ├── packages/
-│   └── okf-search/                Universal ESM TypeScript wrapper for Node.js and Web
-└── fixtures/                      Pinned OKF conformance fixtures and evaluation corpora
+│   └── okf-search-wasm/           Universal ESM TypeScript package (`okf-search-wasm` on npm)
+├── scripts/                       Local pre-push and release verification scripts
+└── fixtures/                      Pinned OKF conformance fixtures and query suites
 ```
 
 ### Package roles
 
 - **`crates/types` (`okf-search-types`)** — Leaf value crate. Defines opaque IDs, document/concept/section/source/occurrence records, query requests, filter predicates, result envelopes, version descriptors, error types, and named limit constants. Compiles on native targets and `wasm32-unknown-unknown`.
-- **`crates/core` (`okf-search-core`)** — Pure domain engine. Defines the driven ports (`DocumentParser`, `IndexStore`, `IndexSnapshot`, `SourceProvider`, `Clock`), implements the OKF semantic projector, dependency graph, incremental reconciliation, link/citation resolver, Unicode identifier/prose analyzer, metadata and body inverted indexes, query planner, evidence packer, serialized-byte payload fitter, and portable binary snapshot codec. Includes an in-memory `MemoryStore` adapter used as both the conformance oracle and the WASM runtime store.
-- **`crates/parser` (`okf-search-parser`)** — Driven parser adapter. Pure-Rust OKF parser implementing `DocumentParser` over OKF-YAML frontmatter and GFM Markdown bodies (headings, sections, tables, code fences, links, footnotes). Compiles identically on native targets and `wasm32-unknown-unknown` with zero C dependencies.
+- **`crates/core` (`okf-search-core`)** — Pure domain engine. Defines the driven ports (`DocumentParser`, `IndexStore`, `IndexSnapshot`, `SourceProvider`, `Clock`), implements the OKF semantic projector, dependency graph, incremental reconciliation, link/citation resolver, Unicode identifier/prose analyzer, metadata and body inverted indexes, query planner, evidence packer, serialized-byte payload fitter, and compressed single-file (`OSNP`) and sharded (`OSNM`/`OSNS`) portable snapshot codecs. Includes an in-memory `MemoryStore` adapter used as both the conformance oracle and the WASM runtime store.
+- **`crates/parser` (`okf-search-parser`)** — Driven parser adapter. Pure-Rust OKF parser implementing `DocumentParser` using `pulldown-cmark` for CommonMark/GFM bodies (headings, sections, tables, code fences, links, footnotes) and a custom OKF-YAML frontmatter scanner. Compiles identically on native targets and `wasm32-unknown-unknown` with zero C dependencies.
 - **`crates/store` (`okf-search-store`)** — Native driven adapters. Implements `IndexStore` as an immutable generation store on disk (content-addressed compressed packs, keyed base/delta tables, atomic `CURRENT` pointer, shared reader leases, compaction) and implements `SourceProvider` for local filesystem bundle walking with no-symlink traversal. Native-only; never linked into `wasm`.
-- **`crates/okf-search` (`okf-search`)** — Primary Rust library crate. Composition root for embedded Rust hosts. Wires `parser` and `store` (or `MemoryStore`) behind `core` ports and exports `KnowledgeIndex`, `MemoryIndex`, `SearchService`, `OpenOptions`, and snapshot export/import helpers.
+- **`crates/okf-search` (`okf-search`)** — Primary Rust library crate (published as `okf-search` on crates.io). Composition root for embedded Rust hosts. Wires `parser` and `store` (or `MemoryStore`) behind `core` ports and exports `KnowledgeIndex`, `MemoryIndex`, `SearchService`, `OpenOptions`, and single-file/sharded snapshot export/import helpers.
 - **`crates/cli` (`okf-search-cli`)** — Thin driving adapter producing the `okf-search` executable. Parses CLI flags via `clap`, invokes `okf-search`, and renders human-readable text or bounded compact JSON. Wires no adapters directly.
 - **`crates/wasm` (`okf-search-wasm`)** — Thin driving adapter compiled to `wasm32-unknown-unknown` via `wasm-bindgen`. Wires `okf-search-core`, `okf-search-parser`, and `MemoryStore` with zero filesystem or C dependencies.
-- **`packages/okf-search`** — Thin TypeScript ESM wrapper published for Node.js and Web browsers. Loads the `.wasm` module explicitly (supporting both browser `fetch`/`WebAssembly.instantiateStreaming` and Node.js `fs/promises` or direct `Uint8Array` bytes), validates inputs at the JS boundary, and exports idiomatic TypeScript types matching `canonical-types.schema.json`.
+- **`crates/bench` (`okf-search-bench`)** — Unreleased verification crate hosting Criterion latency/throughput benchmarks and the accuracy evaluation harness over real OKF corpora.
+- **`packages/okf-search-wasm`** — Thin TypeScript pure-ESM wrapper published as `okf-search-wasm` on npm for Node.js and Web browsers. Built, checked, and tested with the Vite+ (`vp`) toolchain plus `knip`; validates inputs with `valibot` against `canonical-types.schema.json`; supports parallel sharded snapshot loading.
 
 ---
 
@@ -70,9 +74,9 @@ All workspace dependencies flow strictly inward. Adapters depend on `core` and `
 
 ```
    Driving adapters & hosts                   Web / Node.js host
-   ┌──────────────┐  ┌───────────────┐        ┌─────────────────────┐
-   │ Rust host    │  │ okf-search-cli│        │ packages/okf-search │ (TypeScript)
-   └──────┬───────┘  └───────┬───────┘        └──────────┬──────────┘
+   ┌──────────────┐  ┌───────────────┐        ┌──────────────────────────┐
+   │ Rust host    │  │ okf-search-cli│        │ packages/okf-search-wasm │ (TypeScript)
+   └──────┬───────┘  └───────┬───────┘        └────────────┬─────────────┘
           └─────────┬────────┘                           │
                     ▼                                    ▼
        ┌────────────────────────┐            ┌──────────────────────┐
@@ -100,8 +104,8 @@ All workspace dependencies flow strictly inward. Adapters depend on `core` and `
 Rules:
 
 - `okf-search-types` has zero internal workspace dependencies and zero target-specific OS dependencies.
-- `okf-search-core` depends only on `okf-search-types` and WASM-compatible pure-Rust crates (`serde`, `blake3`, `globset`, `thiserror`, `tracing`). It never depends on `okf-search-parser`, `okf-search-store`, `std::fs`, `zstd`, `clap`, or `wasm-bindgen`.
-- `okf-search-parser` depends only on `okf-search-core`, `okf-search-types`, and WASM-compatible pure-Rust crates. No C compiler or native FFI is allowed in `parser`.
+- `okf-search-core` depends only on `okf-search-types` and WASM-compatible pure-Rust crates (`serde`, `blake3`, `globset`, `miniz_oxide`, `lz4_flex`, `thiserror`, `tracing`). It never depends on `okf-search-parser`, `okf-search-store`, `std::fs`, `zstd`, `clap`, or `wasm-bindgen`.
+- `okf-search-parser` depends only on `okf-search-core`, `okf-search-types`, and WASM-compatible pure-Rust crates (`pulldown-cmark`). No C compiler or native FFI is allowed in `parser`.
 - `okf-search-store` is the only crate permitted to touch `std::fs`, file locking, `rustix`, or native compression (`zstd`).
 - `okf-search-cli` depends only on `okf-search` and `okf-search-types` (plus `clap` and rendering dependencies). It never imports `okf-search-store` or `okf-search-parser` directly.
 - `okf-search-wasm` depends only on `okf-search-core`, `okf-search-parser`, `okf-search-types`, and `wasm-bindgen` / `serde-wasm-bindgen`. It never pulls `okf-search-store`.
@@ -121,9 +125,10 @@ Rules:
 
 ### TypeScript package settings
 
-- **Module format:** Pure ESM (`"type": "module"`), targeting ES2022 with dual-environment exports (`browser` and `node` / `default` conditions in `package.json`).
+- **Module format:** Pure ESM only (`"type": "module"`, no CJS build), targeting ES2022 with dual-environment exports (`browser` and `node` / `default` conditions in `package.json`).
 - **Compiler strictness:** `strict: true`, `noUncheckedIndexedAccess: true`, `exactOptionalPropertyTypes: true`, `noImplicitOverride: true`, `isolatedModules: true`, `verbatimModuleSyntax: true`.
-- **Runtime portability:** Zero Node-only imports in the universal entry point; optional Node filesystem helpers live in a dedicated subpath export (`okf-search/node`).
+- **Toolchain:** Unified Vite+ (`vp`) configuration (`vite.config.ts`) covering formatting (`Oxfmt`), linting (`Oxlint`), typechecking, Vitest + Vitest Browser Mode (`vp test`), and library packaging (`vp pack`), paired with `knip --strict` for unused-code/dependency checks.
+- **Runtime portability:** Zero Node-only imports in the universal entry point (`okf-search-wasm`); optional Node filesystem helpers live in a dedicated subpath export (`okf-search-wasm/node`).
 
 ---
 
@@ -138,7 +143,7 @@ Rules:
 ### Sync vs async execution
 
 - Core indexing, mutation, snapshot encoding/decoding, and querying are **synchronous** and deterministic. Synchronous execution avoids async runtime lock-in for embedded Rust hosts and eliminates promise overhead per query in WASM.
-- In `packages/okf-search`, WASM binary loading (`init()`) is asynchronous because browsers require `WebAssembly.instantiateStreaming` for large modules; all subsequent index operations on an initialized `OkfIndex` instance are synchronous.
+- In `packages/okf-search-wasm`, WASM binary loading (`initOkfSearch()`) and parallel HTTP/Node shard fetching (`loadShardedSnapshot()`) are asynchronous; all index mutation and query methods on an initialized `OkfIndex` instance are synchronous.
 
 ### IDs and hashing
 
@@ -169,13 +174,14 @@ The baseline stack is adopted as greenfield policy prior to repository bootstrap
 | Hashing | `blake3` (pure-Rust compatible) | `core`, `store` | SIMD-accelerated on native, portable on `wasm32-unknown-unknown` |
 | Glob matching | `globset` | `core` | Deterministic path filtering without regex backtracking |
 | Error derivation | `thiserror` | All Rust crates | Typed errors-as-data without boilerplate |
-| Markdown parsing substrate | Pure-Rust CommonMark/GFM parser + custom OKF-YAML scanner | `parser` | Identical native and WASM behavior with zero C/FFI toolchain |
-| Native disk compression | `zstd` (native store only) | `store` | Fast decompression for local disk packs (matching `graph-search`) |
-| Portable snapshot compression | Pure-Rust framing (uncompressed or pure-Rust deflate/LZ4) | `core` | Cross-compatible across CLI, native Rust, Node.js, and Web WASM |
+| Markdown parsing substrate | `pulldown-cmark` + custom OKF-YAML scanner | `parser` | Mature pure-Rust CommonMark/GFM + footnotes + exact byte spans with zero C/FFI |
+| Native disk compression | `zstd` (native store only) | `store` | Fast decompression for local disk packs |
+| Portable snapshot & shard compression | `miniz_oxide` (default deflate) + `lz4_flex` (opt-in) | `core` | Pure-Rust encode/decode on native and WASM; high compression ratio for web transfer + `DecompressionStream('deflate-raw')` compatibility |
 | Native CLI | `clap` (derive) | `cli` | Typed flag parsing, generated help, strict value validation |
-| WASM bridge | `wasm-bindgen`, `serde-wasm-bindgen` | `wasm` | Direct JS/WASM interop with TypeScript declaration support |
-| TypeScript wrapper | TypeScript (strict ESM), `vitest` | `packages/okf-search` | Universal Node.js and Web ergonomics with boundary validation |
-| Property & perf testing | `proptest`, `criterion` | Dev-dependencies | Differential invariants and rigorous regression benchmarking |
+| WASM bridge | `wasm-bindgen` | `wasm` | Direct JS/WASM interop with compact JSON + `Uint8Array` transfer |
+| TypeScript stack | Vite+ (`vp`: Oxlint, Oxfmt, Vitest, Rolldown, `vp pack`), `valibot`, `knip` | `packages/okf-search-wasm` | Unified fast TS toolchain, browser-mode WASM tests, tiny boundary validation, strict dead-code checks |
+| Rust testing & benchmarking | `cargo-nextest`, `proptest`, `criterion` | Dev / `crates/bench` | Fast isolated test execution, property testing, statistical regression benchmarks |
+| License | MIT | Repo-wide | Single permissive license across all crates, packages, and first-party reference fixtures |
 
 ---
 
@@ -194,13 +200,12 @@ Per-package specifications live under `.specs/<package>/specs/` as numbered mark
 
 **Decisions**
 
-- *Hexagonal crate split.* **Seven focused Rust crates plus one TypeScript wrapper package.** Separating `types`, `core`, `parser`, `store`, `okf-search`, `cli`, and `wasm` makes dependency-direction violations impossible to compile and keeps `store`'s OS/C dependencies completely out of the `wasm32-unknown-unknown` build graph.
-- *Parser portability.* **Pure-Rust OKF parser everywhere, differentially tested against `tree-sitter-okf` fixtures.** Using `tree-sitter-okf` directly pulls C code that breaks clean `wasm-bindgen` builds on `wasm32-unknown-unknown`; one pure-Rust parser behind `DocumentParser` eliminates native-versus-WASM drift while keeping `#![forbid(unsafe_code)]`.
-- *Synchronous core API.* **Synchronous Rust core and WASM query methods; async WASM module init only.** Local index operations are CPU- and local-I/O-bound; keeping core synchronous removes async-runtime lock-in for Rust consumers and simplifies JS/TS usage after initialization.
-- *Independent storage adapters.* **Disk generation store in `store`, in-memory store and portable binary snapshot codec in `core`.** Browsers lack POSIX filesystems, so splitting persistence into a native disk adapter and a portable byte snapshot lets Web, Node.js, and CLI share one index artifact format.
+- *Hexagonal crate split.* **Eight focused Rust crates (seven runtime + `bench`) plus one TypeScript wrapper package (`okf-search-wasm`).** Separating `types`, `core`, `parser`, `store`, `okf-search`, `cli`, `wasm`, and `bench` makes dependency-direction violations impossible to compile and keeps `store`'s OS/C dependencies completely out of the `wasm32-unknown-unknown` build graph.
+- *Parser portability.* **Pure-Rust OKF parser (`pulldown-cmark` + OKF-YAML scanner) everywhere, differentially tested against `tree-sitter-okf` fixtures.** Using `tree-sitter-okf` directly pulls C code that breaks clean `wasm-bindgen` builds on `wasm32-unknown-unknown`; one pure-Rust parser behind `DocumentParser` eliminates native-versus-WASM drift while keeping `#![forbid(unsafe_code)]`.
+- *Day-one compression and sharded portable snapshots.* **Pure-Rust `miniz_oxide` deflate (default) + `lz4_flex` (opt-in) across both single-file `OSNP` and hash-bucketed `OSNM`/`OSNS` shards.** Large corpora like `inkling-research-graph` (23,818 docs / 51.5 MiB raw) require compression and parallel shard fetching/decompression to load quickly on Web.
+- *TypeScript stack.* **Vite+ (`vp`), `valibot`, and `knip` with pure ESM and canonical `snake_case`.** Vite+ consolidates linting, formatting, Vitest Browser Mode, and packaging into one config; `valibot` keeps browser validation bundles small; `knip` eliminates dead exports and unused dependencies.
+- *Repository licensing.* **MIT license repo-wide with no additional third-party attribution `NOTICE` for reference projects.** All referenced baseline repositories (`graph-search`, `tree-sitter-okf`, `inkling-research-graph`) are first-party projects owned by the same author.
 
 **Open questions**
 
-- *Portable snapshot compression codec.* Should the portable snapshot format (`core`) ship uncompressed with BLAKE3 checksums initially, or use a pure-Rust compressor (`lz4_flex` or `miniz_oxide`) to shrink browser download payloads?
-- *TypeScript boundary validator.* Should `packages/okf-search` use `valibot` (smaller bundle size for web consumers) or `zod` for validating JS inputs against the canonical schema?
-- *Workspace license notice.* `graph-search`'s README notes license confirmation is pending despite `MIT` in `Cargo.toml`, and OKF example fixture bundles are Apache-2.0; confirm final license and `NOTICE` wording before the first public release.
+(None at this stage.)

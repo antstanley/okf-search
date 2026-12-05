@@ -2,45 +2,46 @@
 
 **Status:** Draft · **Date:** 2026-12-05 · **Owner:** Ant Stanley · **Scope:** okf-search
 
-This page specifies the WebAssembly adapter crate (`okf-search-wasm`) and the universal TypeScript wrapper (`packages/okf-search`) usable in both **Node.js** and **Web browsers**. It reuses the exact pure-Rust core, OKF parser, in-memory store, and portable `OSNP` snapshot format defined in [02-okf-parsing-and-resolution.md](02-okf-parsing-and-resolution.md) through [04-retrieval-and-evidence.md](04-retrieval-and-evidence.md).
+This page specifies the WebAssembly adapter crate (`okf-search-wasm`) and the universal pure-ESM TypeScript package (`packages/okf-search-wasm`, published as `okf-search-wasm` on npm) usable in both **Node.js** and **Web browsers**. It reuses the pure-Rust core, `pulldown-cmark` + OKF-YAML parser, in-memory store, and compressed single-file (`OSNP`) and sharded (`OSNM`/`OSNS`) snapshot codecs defined in [02-okf-parsing-and-resolution.md](02-okf-parsing-and-resolution.md) through [04-retrieval-and-evidence.md](04-retrieval-and-evidence.md).
 
 ---
 
 ## Responsibilities
 
-1. **`okf-search-wasm` (Rust `wasm-bindgen` crate):** Compile `okf-search-core`, `okf-search-parser`, and `okf-search-types` to `wasm32-unknown-unknown` with zero C toolchains, exposing `WasmOkfIndex` for creating, mutating, snapshotting, and querying OKF indexes.
-2. **`packages/okf-search` (TypeScript ESM package):** Provide universal module initialization across Node.js and Web browsers, validate inbound options at the JS boundary, expose a strictly typed `OkfIndex` API with deterministic memory disposal, and offer optional Node.js filesystem helpers under a dedicated subpath export.
+1. **`okf-search-wasm` (Rust `wasm-bindgen` crate):** Compile `okf-search-core`, `okf-search-parser`, and `okf-search-types` to `wasm32-unknown-unknown` with zero C dependencies, exposing `WasmOkfIndex` for index creation, mutation, compressed single-file/sharded snapshots, and bounded search.
+2. **`packages/okf-search-wasm` (pure-ESM TypeScript package):** Provide universal module initialization across Node.js and Web browsers, orchestrate parallel sharded snapshot fetching, validate inputs with `valibot` against `canonical-types.schema.json` using canonical `snake_case` fields, enforce deterministic memory disposal, and expose optional Node.js filesystem helpers under `okf-search-wasm/node`.
 
-This subsystem does **not** own: parsing or search semantics in TypeScript, browser storage orchestration (IndexedDB/OPFS/Cache API belong to the host app), or native filesystem watching.
+This subsystem does **not** own: reimplementing OKF parsing or scoring in TypeScript, shipping a built-in Worker runtime wrapper (guidance is provided below for host apps), or CommonJS (`require`) builds.
 
 ---
 
 ## Architecture and runtime loading
 
 ```
-  Browser / Web Worker / Edge              Node.js App (ESM / TS)
-  ┌──────────────────────────┐             ┌─────────────────────────────────┐
-  │ import { initOkfSearch,  │             │ import { initOkfSearch,         │
-  │   OkfIndex } from        │             │   OkfIndex } from 'okf-search'  │
-  │   'okf-search'           │             │ import { indexDirectory,        │
-  │   (browser export)       │             │   saveSnapshot } from           │
-  └────────────┬─────────────┘             │   'okf-search/node'             │
-               │                           └────────────────┬────────────────┘
-               │ WebAssembly.instantiateStreaming           │ node:fs/promises
-               │ or Uint8Array / Module                     │ readFile -> wasm
-               └─────────────────────┬──────────────────────┘
-                                     ▼
-                       ┌───────────────────────────┐
-                       │  okf_search_wasm_bg.wasm  │  (wasm32-unknown-unknown)
-                       │  wasm-bindgen glue        │  zero C, zero WASI,
-                       │  MemoryStore + OkfParser  │  zero ambient Date/FS
-                       └───────────────────────────┘
+  Browser / Web Worker / Service Worker        Node.js App (Pure ESM / TS)
+  ┌────────────────────────────────────┐       ┌──────────────────────────────────┐
+  │ import { initOkfSearch, OkfIndex,  │       │ import { initOkfSearch, OkfIndex,│
+  │   loadShardedIndex }               │       │   loadShardedIndex }             │
+  │   from 'okf-search-wasm'           │       │   from 'okf-search-wasm'         │
+  │   (browser export, zero node:*)    │       │ import { indexDirectory, ... }   │
+  └─────────────────┬──────────────────┘       │   from 'okf-search-wasm/node'    │
+                    │                          └────────────────┬─────────────────┘
+                    │ instantiateStreaming +                    │ node:fs/promises
+                    │ parallel HTTP/2 shard fetch               │ readFile -> wasm
+                    └─────────────────────┬─────────────────────┘
+                                          ▼
+                            ┌───────────────────────────┐
+                            │  okf_search_wasm_bg.wasm  │  (wasm32-unknown-unknown)
+                            │  MemoryStore · OkfParser  │  zero C, zero WASI,
+                            │  miniz_oxide · lz4_flex   │  zero ambient Date/FS
+                            └───────────────────────────┘
 ```
 
-### Package `exports` map (`packages/okf-search/package.json`)
+### Package `exports` map (`packages/okf-search-wasm/package.json`)
 
 ```json
 {
+  "name": "okf-search-wasm",
   "type": "module",
   "exports": {
     ".": {
@@ -60,42 +61,49 @@ This subsystem does **not** own: parsing or search semantics in TypeScript, brow
 
 Loading rules:
 
-- The universal `"."` entry (`web.js`) imports **zero** `node:*` built-in modules so Vite, esbuild, Rollup, Webpack, and native browser `<script type="module">` load it without polyfills.
-- `initOkfSearch(source?)` is idempotent and concurrency-safe (concurrent calls share one in-flight promise).
-  - In **Web** (`browser` / `default` condition): accepts `URL | RequestInfo | Response | BufferSource | WebAssembly.Module`. When omitted, resolves `new URL('../wasm/okf_search_wasm_bg.wasm', import.meta.url)` and calls `WebAssembly.instantiateStreaming` with `ArrayBuffer` fallback when MIME type is not `application/wasm`.
-  - In **Node.js** (`node` condition): accepts `URL | BufferSource | WebAssembly.Module`. When omitted, reads the colocated `.wasm` file via `node:fs/promises` relative to `import.meta.url` and instantiates it with `WebAssembly.instantiate`.
-- Calling `OkfIndex.create()` or `OkfIndex.fromSnapshot()` before `initOkfSearch()` completes throws `OkfSearchError` with `code: "invalid_config"`.
+- Pure ESM only; zero `node:*` imports in the `"."` (`web.js`) entry so Vite+, esbuild, Rolldown, and native browser `<script type="module">` load it without polyfills.
+- `initOkfSearch(source?)` is idempotent and concurrency-safe (concurrent calls share one promise). In Web, omitting `source` resolves `new URL('../wasm/okf_search_wasm_bg.wasm', import.meta.url)` via `WebAssembly.instantiateStreaming` (with `ArrayBuffer` fallback). In Node.js, omitting `source` reads the colocated `.wasm` via `node:fs/promises`.
+- Calling `OkfIndex` constructors before `initOkfSearch()` completes throws `OkfSearchError` (`code: "invalid_config"`).
 
 ---
 
 ## TypeScript API contract
 
+All structured request and response types preserve canonical `snake_case` field names matching [`canonical-types.schema.json`](canonical-types.schema.json) and are validated at runtime with `valibot`.
+
 ```ts
-export type WasmSource =
-  | URL
-  | RequestInfo
-  | Response
-  | BufferSource
-  | WebAssembly.Module;
+export type WasmSource = URL | RequestInfo | Response | BufferSource | WebAssembly.Module;
 
 export function initOkfSearch(source?: WasmSource): Promise<void>;
+
+export function loadShardedIndex(
+  manifestUrl: string | URL,
+  options?: ShardedLoadOptions,
+): Promise<OkfIndex>;
 
 export class OkfIndex implements Disposable {
   static create(options?: CreateIndexOptions): OkfIndex;
   static fromSnapshot(bytes: Uint8Array, options?: OpenSnapshotOptions): OkfIndex;
+  static fromShardManifest(manifestBytes: Uint8Array): OkfIndex;
 
-  // Bundle registration and index mutation (synchronous, atomic per call).
+  // Incremental sharded loading and O(1) bucket resolution.
+  loadShard(shardBytes: Uint8Array): ShardLoadState;
+  shardBucketFor(bundle_key: string, relative_path: string): number | null;
+  shardState(): ShardLoadState;
+
+  // Bundle registration and atomic mutations (synchronous).
   registerBundle(bundle: BundleRegistration): void;
-  unregisterBundle(bundleKey: string): SyncReport;
-  upsertDocument(bundleKey: string, relativePath: string, content: string): MutationReport;
-  removeDocument(bundleKey: string, relativePath: string): MutationReport;
-  upsertArtifact(bundleKey: string, relativePath: string): MutationReport;
-  removeArtifact(bundleKey: string, relativePath: string): MutationReport;
-  replaceBundle(bundleKey: string, documents: readonly DocumentInput[]): MutationReport;
+  unregisterBundle(bundle_key: string): SyncReport;
+  upsertDocument(bundle_key: string, relative_path: string, content: string): MutationReport;
+  removeDocument(bundle_key: string, relative_path: string): MutationReport;
+  upsertArtifact(bundle_key: string, relative_path: string): MutationReport;
+  removeArtifact(bundle_key: string, relative_path: string): MutationReport;
+  replaceBundle(bundle_key: string, documents: readonly DocumentInput[]): MutationReport;
   applyBatch(ops: readonly MutationOp[]): MutationReport;
 
-  // Portable binary snapshot export (OSNP v1; default include_source: true).
+  // Compressed snapshot export (default compression: "deflate", include_source_text: true).
   toSnapshot(options?: SnapshotOptions): Uint8Array;
+  toShardedSnapshot(options?: ShardedSnapshotOptions): ShardedSnapshotBundle;
 
   // Search and inspection (synchronous, bounded to 64 KiB JSON contract).
   lookup(request: LookupRequest): LookupResult;
@@ -105,59 +113,52 @@ export class OkfIndex implements Disposable {
   status(request?: StatusRequest): StatusResult;
   diagnostics(request?: DiagnosticsRequest): DiagnosticsResult;
 
-  // Deterministic WASM heap release.
   dispose(): void;
   [Symbol.dispose](): void;
 }
-
-export class OkfSearchError extends Error {
-  readonly code: ErrorCode;
-  readonly details?: Record<string, unknown>;
-}
 ```
 
-### Optional Node.js helpers (`okf-search/node`)
+### Parallel sharded loading (`loadShardedIndex`)
 
-```ts
-export function indexDirectory(
-  index: OkfIndex,
-  bundleKey: string,
-  rootDir: string,
-  policy?: AdmissionPolicy,
-): Promise<MutationReport>;
+`ShardedLoadOptions` accepts `concurrency` (default `6`), `source_mode` (`"eager" | "lazy" | "none"`, default `"eager"`), `load_deps` (`boolean`, default `false` for read-only web clients), `fetch` (custom fetcher for tests/Service Workers), `signal` (`AbortSignal`), and `on_stage_ready(stage: "meta" | "regions" | "source", index: OkfIndex)`.
 
-export function saveSnapshot(
-  index: OkfIndex,
-  filePath: string,
-  options?: SnapshotOptions,
-): Promise<void>;
+1. Fetches `manifest.osnm`, instantiates `OkfIndex.fromShardManifest()`, and verifies `VersionVector`.
+2. Fetches all `meta-*` shards concurrently (up to `concurrency`), loads them, and fires `on_stage_ready("meta", index)` so `lookup`, `relations`, `status`, and metadata search become interactive before body regions arrive.
+3. Fetches all `regions-*` shards concurrently, loads them, and fires `on_stage_ready("regions", index)` for full ranked body search.
+4. When `source_mode === "eager"`, fetches all `source-*` shards concurrently; when `"lazy"`, callers resolve `index.shardBucketFor(bundle_key, relative_path)` and fetch/call `index.loadShard()` only for the specific bucket(s) needed by top-k excerpts or `read`.
 
-export function loadSnapshot(
-  filePath: string,
-  options?: OpenSnapshotOptions,
-): Promise<OkfIndex>;
-```
+### Optional Node.js helpers (`okf-search-wasm/node`)
 
-- `indexDirectory` walks `rootDir` using `node:fs/promises` without following symlinks, applies `AdmissionPolicy` (excluding hidden/ignored paths as configured, cataloging non-Markdown files as artifacts, enforcing `DOCUMENT_BYTES_MAX` and `CORPUS_FILES_MAX`), and commits the bundle via `replaceBundle`.
-- `saveSnapshot` writes to `<filePath>.tmp` and renames atomically to prevent truncated snapshot files.
+`indexDirectory(index, bundle_key, root_dir, policy?)`, `saveSnapshot(index, file_path, options?)`, `loadSnapshot(file_path)`, `saveShardedSnapshot(index, dir_path, options?)`, and `loadShardedSnapshotFromDir(dir_path, options?)` operate over `node:fs/promises` without following symlinks and use atomic `.tmp` + rename writes.
 
 ---
 
-## WASM boundary, memory, and error semantics
+## Web Worker and Service Worker integration guidance
 
-### Crossing the `wasm-bindgen` boundary
+`okf-search-wasm` stays worker-agnostic so applications retain control over thread scheduling and caching. Recommended host patterns for large corpora (such as `inkling-research-graph` at 23,818 documents):
 
-- Request and response DTOs cross `crates/wasm` as compact UTF-8 JSON strings validated against `canonical-types.schema.json` on both sides (`packages/okf-search` validates inputs before crossing; `crates/wasm` revalidates all requests via core before execution). Passing compact JSON avoids complex `JsValue` structural reflection, enforces the exact 64 KiB `RESPONSE_BYTES_MAX` cap identically to native Rust and CLI, and guarantees zero `undefined`-vs-`null` discrepancies.
-- Bulk document content (`upsertDocument`, `replaceBundle`) passes strings directly; portable snapshots (`toSnapshot`, `fromSnapshot`) pass raw `Uint8Array` views (`&[u8]` / `Vec<u8>`) without base64 overhead.
-- Wall-clock injection: whenever a caller omits `as_of` on `search`, `lookup`, `relations`, or `status`, `packages/okf-search` supplies `new Date().toISOString()` as an explicit RFC 3339 string so `crates/wasm` never calls ambient JS `Date.now()` inside core logic.
+### Dedicated Web Worker pattern (off-main-thread search & shard hydration)
 
-### Memory lifecycle and bounds
+- Instantiate `initOkfSearch()` and `OkfIndex` inside a dedicated ES module worker (`new Worker(new URL('./okf.worker.ts', import.meta.url), { type: 'module' })`) so parsing, shard decompression, and BM25 ranking never block UI frames.
+- Send typed request-ID messages (`{ id, op: 'loadSharded' | 'search' | 'lookup' | 'read' | 'upsert', payload }`) over `postMessage`. When transferring raw `.osnp` or `.osns` bytes between main thread and worker, pass `[bytes.buffer]` in the `Transferable` list for zero-copy handoff.
+- For ultra-large bundles, parallel worker pools may pre-decompress `deflate` `.osns` shard bodies via browser `DecompressionStream('deflate-raw')` (preserving the `OKFSNS01` verification header or verifying the BLAKE3 digest) before posting buffers into the index-owning worker.
 
-- `WasmOkfIndex` owns a Rust `MemoryIndex` inside WASM linear memory. `OkfIndex.dispose()` (and `using index = OkfIndex.create()` via `Symbol.dispose`) immediately calls `wasmHandle.free()` and marks the wrapper disposed.
-- Any method invoked on a disposed `OkfIndex` throws `OkfSearchError` (`code: "invalid_request"`) rather than triggering a WASM null-pointer panic.
-- A `FinalizationRegistry` safety net may free leaked handles on GC if supported by the runtime, but explicit `dispose()` is the documented contract.
-- `crates/wasm` compiles with `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, and `panic = "abort"`. Snapshot import enforces `WASM_SNAPSHOT_BYTES_MAX` (64 MiB default) before allocating inside 32-bit WASM linear memory.
-- Every Rust `Error` serializes to `ErrorEnvelope` JSON; `packages/okf-search` parses it and throws `OkfSearchError` preserving `code` and `details`.
+### Service Worker + Cache API pattern (immutable shard caching & offline search)
+
+- Serve content-addressed `*-<blake3_16>.osns` shard files with `Cache-Control: public, max-age=31536000, immutable` and `manifest.osnm` with `Cache-Control: no-cache` (or short `max-age`).
+- In the Service Worker `fetch` handler:
+  1. Match `manifest.osnm` with **network-first (fallback to cache)** so clients discover newly published generations promptly while staying offline-capable.
+  2. Match `*.osns` shards with **cache-first** inside a named Cache Storage bucket (`okf-shards-v1`); because filenames include their BLAKE3 prefix, hits never serve stale bytes and incremental corpus updates download only changed buckets.
+  3. After a new `manifest.osnm` activates, sweep cached `*.osns` URLs not listed in the active manifest's `shards[]` to bound browser storage quota.
+
+---
+
+## WASM boundary, memory, and build settings
+
+- Structured requests and responses cross `wasm-bindgen` as compact UTF-8 JSON strings (`valibot`-validated in TS and revalidated in Rust core) so WASM obeys the exact 64 KiB `RESPONSE_BYTES_MAX` ceiling and canonical `snake_case` schema. Raw documents pass as UTF-8 strings; snapshots and shards pass as raw `Uint8Array` views.
+- When `as_of` is omitted on a JS query, `packages/okf-search-wasm` injects `new Date().toISOString()` before calling WASM so `crates/wasm` never reads ambient JS `Date`.
+- `OkfIndex.dispose()` / `[Symbol.dispose]()` frees WASM linear memory deterministically; subsequent calls throw `OkfSearchError` (`code: "invalid_request"`).
+- `crates/wasm` compiles with `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`. `packages/okf-search-wasm` builds with Vite+ (`vp pack`), checks with `vp check` and `knip --strict`, and tests in Node.js + **Vitest Browser Mode** (`vp test`).
 
 ---
 
@@ -167,23 +168,25 @@ export function loadSnapshot(
 crates/wasm/
 ├── Cargo.toml                 crate-type = ["cdylib", "rlib"]; zero native store deps
 └── src/
-    ├── lib.rs                 WasmOkfIndex #[wasm_bindgen] exports & JSON boundary
+    ├── lib.rs                 WasmOkfIndex #[wasm_bindgen] exports & JSON/Uint8Array boundary
     └── error.rs               CoreError -> ErrorEnvelope JSON conversion
 
-packages/okf-search/
-├── package.json               Dual ESM exports (browser, node, ./node, ./wasm)
+packages/okf-search-wasm/
+├── package.json               Pure-ESM exports (browser, node, ./node, ./wasm)
+├── vite.config.ts             Vite+ config (Oxfmt, Oxlint, Vitest + Browser Mode, vp pack)
+├── knip.json                  Strict unused file/export/dependency config
 ├── tsconfig.json              Strict TS config (ES2022, verbatimModuleSyntax)
 ├── src/
-│   ├── index.ts               Shared OkfIndex class, OkfSearchError, types
-│   ├── web.ts                 Browser/universal initOkfSearch + re-exports
+│   ├── index.ts               OkfIndex, loadShardedIndex, OkfSearchError, snake_case types
+│   ├── web.ts                 Browser initOkfSearch + re-exports (zero node:*)
 │   ├── node-entry.ts          Node.js default initOkfSearch + re-exports
-│   ├── node.ts                Node filesystem helpers (indexDirectory, save/loadSnapshot)
-│   ├── schema.ts              Runtime boundary validators matching canonical-types.schema.json
-│   └── assert.ts              Tiger-style invariant() and assertNever() helpers
+│   ├── node.ts                Node fs helpers (indexDirectory, save/load single & sharded)
+│   ├── schema.ts              valibot validators matching canonical-types.schema.json
+│   └── assert.ts              Tiger-style invariant() and assertNever()
 └── tests/
-    ├── index.test.ts          Mutation, snapshot round-trip, search, error, disposal tests
-    ├── web-loader.test.ts     Web init paths (Uint8Array, Response, URL) without node:*
-    └── node-helpers.test.ts   indexDirectory (no-symlink, exclusions) + snapshot file tests
+    ├── index.test.ts          Mutation, OSNP + OSNM/OSNS round-trip, search, disposal
+    ├── web-loader.test.ts     Vitest Browser Mode: parallel HTTP shard load + Worker test
+    └── node-helpers.test.ts   Node directory indexing and atomic snapshot file tests
 ```
 
 ---
@@ -192,17 +195,16 @@ packages/okf-search/
 
 **Assumptions**
 
-- Target browsers and Node.js LTS runtimes support WebAssembly 1.0 (core), `TextEncoder`/`TextDecoder`, `Uint8Array`, and ES2022 modules.
-- Host applications in browsers decide their own persistence mechanism (IndexedDB, OPFS, HTTP CDN, Service Worker cache) for `Uint8Array` snapshots.
+- Target browsers and Node.js 22+ LTS runtimes support WebAssembly 1.0 (core), `TextEncoder`/`TextDecoder`, `Uint8Array`, ES2022 modules, and `fetch`.
+- Host applications manage browser persistence (Cache API, IndexedDB, OPFS) and Worker lifecycle around `OkfIndex`.
 
 **Decisions**
 
-- *JSON strings + `Uint8Array` across the WASM boundary.* **Pass structured requests/responses as compact UTF-8 JSON and snapshots as `Uint8Array`.** Compact JSON keeps WASM results byte-for-byte identical to the CLI and Rust library, avoids slow JS-object reflection via `serde-wasm-bindgen`, and preserves exact 64 KiB payload fitting.
-- *Explicit async `initOkfSearch()` with synchronous `OkfIndex` methods.* **Isolate async WASM instantiation to module boot so index mutations and queries stay synchronous.** Browsers forbid synchronous compilation of `.wasm` binaries larger than 4 KiB on the main thread, while synchronous queries keep UI/server call sites simple and deterministic.
-- *Dedicated `okf-search/node` subpath for filesystem helpers.* **Keep the default `"."` entry free of `node:*` imports.** Bundlers targeting browsers fail or emit bloated polyfills when a shared module statically imports `node:fs`.
+- *npm package name and pure ESM.* **Publish `okf-search-wasm` as pure ESM only.** Modern browsers and Node 20+/22+ LTS support ESM natively, avoiding dual CJS/ESM bundle bloat and `.wasm` URL resolution hacks.
+- *Boundary validation and casing.* **Use `valibot` with canonical `snake_case` wire types.** `valibot` minimizes browser bundle overhead and `snake_case` preserves one-to-one fidelity with `canonical-types.schema.json` and CLI JSON.
+- *Worker-agnostic SDK with documented patterns.* **Keep `OkfIndex` worker-agnostic and document Web Worker and Service Worker patterns.** Applications differ in bundler worker transforms and cache eviction rules, while `loadShardedIndex` + `Transferable` `Uint8Array` + immutable `.osns` shard URLs make host wrapping straightforward.
+- *Vite+ (`vp`) and `knip` toolchain with Vitest Browser Mode.* **Standardize TS linting, formatting, packaging, dead-code checks, and real-browser WASM tests on Vite+ and `knip`.** Consolidates configuration into `vite.config.ts` and validates the real browser loader rather than Node-only mocks.
 
 **Open questions**
 
-- *Web Worker helper.* Should `packages/okf-search` stay main-thread/worker-agnostic (host decides whether to run `OkfIndex` inside a Web Worker) or ship an optional worker client wrapper later?
-- *WASM binary size budget.* What target gzipped `.wasm` size ceiling (for example, ≤ 500 KiB gzipped) should CI enforce via a build-size check after M1 compiles?
-- *CommonJS (`require`) compatibility.* Does any target Node.js consumer require dual CJS + ESM output, or is pure ESM (Node 20+/22+ LTS with `require(esm)` support) sufficient?
+- *WASM binary size ceiling.* What target gzipped `.wasm` size ceiling should CI enforce once initial implementation and planned performance optimization passes settle?
