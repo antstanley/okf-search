@@ -2,6 +2,7 @@
 //! deduplication, and per-claim `[^label]` attribution joining into `sources_table`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use okf_search_types::{
     ContentHash, DocumentKey, Excerpt, ExcerptRole, LineSpan, OccurrenceKind, SourceDeclaration,
@@ -13,13 +14,17 @@ use crate::error::CoreError;
 use crate::id_gen::content_hash_bytes;
 use crate::ports::{IndexSnapshot, IndexedDocument, SourceProvider, SourceRead, WorkBudget};
 
+type VerifiedTextAndLines = (Arc<str>, Arc<[usize]>);
+
 /// Cached outcome of capturing and hash-verifying one document's source bytes within a request.
 #[derive(Debug, Clone)]
 pub enum CapturedSource {
     /// Bytes verified verbatim against `DocumentRecord.source_hash`.
     Verified {
-        /// Exact UTF-8 source text.
-        text: String,
+        /// Exact UTF-8 source text (reference-counted to avoid cloning megabyte files per excerpt).
+        text: Arc<str>,
+        /// Precomputed 1-based line start byte offsets for O(1) line slicing.
+        line_starts: Arc<[usize]>,
         /// Observed byte length for mid-request drift detection.
         observed_len: u64,
         /// Observed modification timestamp for mid-request drift detection.
@@ -75,12 +80,24 @@ impl<'a> EvidenceContext<'a> {
         key: &DocumentKey,
         doc: &IndexedDocument,
         budget: &mut WorkBudget,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<Option<Arc<str>>, CoreError> {
+        Ok(self
+            .capture_verified_with_lines(key, doc, budget)?
+            .map(|(text, _)| text))
+    }
+
+    fn capture_verified_with_lines(
+        &mut self,
+        key: &DocumentKey,
+        doc: &IndexedDocument,
+        budget: &mut WorkBudget,
+    ) -> Result<Option<VerifiedTextAndLines>, CoreError> {
         let id_key = identity_map_key(key);
         if let Some(cached) = self.captures.get(key) {
             return match cached {
                 CapturedSource::Verified {
                     text,
+                    line_starts,
                     observed_len,
                     observed_mtime,
                     from_external,
@@ -110,7 +127,7 @@ impl<'a> EvidenceContext<'a> {
                             Some(_) => {}
                         }
                     }
-                    Ok(Some(text.clone()))
+                    Ok(Some((Arc::clone(text), Arc::clone(line_starts))))
                 }
                 CapturedSource::Withheld { .. } => Ok(None),
             };
@@ -119,8 +136,10 @@ impl<'a> EvidenceContext<'a> {
         // Prefer live filesystem verification when external provider has the file;
         // otherwise verify retained snapshot/memory source text against `source_hash`.
         let capture = self.load_and_verify(key, doc, budget)?;
-        let (identity, result_text) = match &capture {
-            CapturedSource::Verified { text, .. } => (
+        let (identity, result_pair) = match &capture {
+            CapturedSource::Verified {
+                text, line_starts, ..
+            } => (
                 SourceIdentity {
                     bundle_key: key.bundle_key.clone(),
                     relative_path: key.relative_path.clone(),
@@ -128,7 +147,7 @@ impl<'a> EvidenceContext<'a> {
                     observed_hash: Some(doc.record.source_hash.clone()),
                     verification: SourceVerification::Verified,
                 },
-                Some(text.clone()),
+                Some((Arc::clone(text), Arc::clone(line_starts))),
             ),
             CapturedSource::Withheld {
                 status,
@@ -151,7 +170,7 @@ impl<'a> EvidenceContext<'a> {
         };
         self.source_identities.insert(id_key, identity);
         self.captures.insert(key.clone(), capture);
-        Ok(result_text)
+        Ok(result_pair)
     }
 
     /// Assembles one hash-verified `Excerpt` covering `[start_line, end_line]` expanded by
@@ -181,10 +200,10 @@ impl<'a> EvidenceContext<'a> {
         }
         budget.context_windows = budget.context_windows.saturating_add(1);
 
-        let Some(full_text) = self.capture_verified_text(key, doc, budget)? else {
+        let Some((full_text, line_starts)) = self.capture_verified_with_lines(key, doc, budget)?
+        else {
             return Ok(None);
         };
-        let line_starts = compute_line_starts(&full_text);
         let total_lines = u32::try_from(line_starts.len()).unwrap_or(u32::MAX).max(1);
         let start_line = target_lines.start_line.saturating_sub(context_lines).max(1);
         let end_line = target_lines
@@ -311,8 +330,10 @@ impl<'a> EvidenceContext<'a> {
         if let Some(retained) = self.snapshot.stored_source_text(key) {
             let observed = content_hash_bytes(retained.as_bytes());
             if observed == doc.record.source_hash {
+                let line_starts = Arc::from(compute_line_starts(retained));
                 return Ok(CapturedSource::Verified {
-                    text: retained.to_owned(),
+                    text: Arc::from(retained),
+                    line_starts,
                     observed_len: u64::try_from(retained.len()).unwrap_or(u64::MAX),
                     observed_mtime: None,
                     from_external: false,
@@ -430,8 +451,10 @@ fn verify_source_read(read: SourceRead, expected_hash: &ContentHash) -> Captured
                 };
             };
             if observed == *expected_hash {
+                let line_starts = Arc::from(compute_line_starts(&text));
                 CapturedSource::Verified {
-                    text,
+                    text: Arc::from(text),
+                    line_starts,
                     observed_len: stat.byte_len,
                     observed_mtime: stat.modified_at,
                     from_external: true,

@@ -85,11 +85,13 @@ pub fn execute_search(
         &mut nav_credit_applied,
     )?;
 
-    let mut ranked = build_ranked_items(
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let (mut ranked, total_found) = build_ranked_items(
         &candidates,
         granularity,
         detail,
         context_lines,
+        limit_usize,
         state,
         filters,
         as_of,
@@ -97,13 +99,11 @@ pub fn execute_search(
         budget,
     )?;
 
-    let total_found = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut truncations = budget.truncations();
     truncations.extend(extra_truncations);
-    if ranked.len() > limit_usize {
-        let omitted = u64::try_from(ranked.len().saturating_sub(limit_usize)).unwrap_or(1);
-        ranked.truncate(limit_usize);
+    let delivered_u64 = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
+    if total_found > delivered_u64 {
+        let omitted = total_found.saturating_sub(delivered_u64).max(1);
         truncations.push(Truncation::new(
             TruncationKind::Results,
             u64::from(limit),
@@ -753,41 +753,51 @@ fn plan_literal(
     Ok(sort_candidates(out))
 }
 
-#[allow(clippy::too_many_arguments)] // Materializes ranked items with detail-appropriate verified excerpts.
+#[allow(clippy::too_many_arguments)] // Materializes top-k ranked items while counting total matches without reading discarded files.
 fn build_ranked_items(
     candidates: &[CandidateScore],
     granularity: SearchGranularity,
     detail: DetailLevel,
     context_lines: u32,
+    limit: usize,
     state: &crate::ports::GenerationState,
     filters: &CompiledFilters,
     as_of: &Timestamp,
     evidence: &mut EvidenceContext<'_>,
     budget: &mut WorkBudget,
-) -> Result<Vec<SearchItem>, crate::error::CoreError> {
-    let mut items = Vec::new();
+) -> Result<(Vec<SearchItem>, u64), crate::error::CoreError> {
+    let mut items = Vec::with_capacity(candidates.len().min(limit));
+    let mut total_found: u64 = 0;
+
     for cand in candidates {
         let Some(doc) = state.documents.get(&cand.doc_key) else {
             continue;
         };
+        let remaining = limit.saturating_sub(items.len());
         if granularity == SearchGranularity::Section && !doc.sections.is_empty() {
-            let sec_items = build_section_items(
+            let (sec_items, sec_matched) = build_section_items(
                 cand,
                 doc,
                 detail,
                 context_lines,
+                remaining,
                 filters,
                 as_of,
                 evidence,
                 budget,
             )?;
-            if !sec_items.is_empty() {
+            if sec_matched > 0 {
+                total_found = total_found.saturating_add(sec_matched);
                 items.extend(sec_items);
                 continue;
             }
             if !filters.matches_document(doc, as_of) {
                 continue;
             }
+        }
+        total_found = total_found.saturating_add(1);
+        if remaining == 0 {
+            continue;
         }
         let excerpts =
             collect_candidate_excerpts(cand, doc, detail, context_lines, state, evidence, budget)?;
@@ -799,7 +809,7 @@ fn build_ranked_items(
         item.omitted_regions = cand.omitted_regions;
         items.push(item);
     }
-    Ok(items)
+    Ok((items, total_found))
 }
 
 #[allow(clippy::too_many_arguments)] // Collects witness, region, fallback, and navigation excerpts for one candidate.
@@ -885,7 +895,7 @@ fn collect_candidate_excerpts(
     }
 
     if detail == DetailLevel::Evidence {
-        for (nav_key, nav_span) in &cand.nav_entries {
+        for (nav_key, nav_span) in cand.nav_entries.iter().take(limits::REGIONS_PER_OWNER_MAX) {
             if let Some(nav_doc) = state.documents.get(nav_key)
                 && let Some(ex) = evidence.build_excerpt(
                     nav_key,
@@ -919,11 +929,12 @@ fn build_section_items(
     doc: &IndexedDocument,
     detail: DetailLevel,
     context_lines: u32,
+    remaining_limit: usize,
     filters: &CompiledFilters,
     as_of: &Timestamp,
     evidence: &mut EvidenceContext<'_>,
     budget: &mut WorkBudget,
-) -> Result<Vec<SearchItem>, crate::error::CoreError> {
+) -> Result<(Vec<SearchItem>, u64), crate::error::CoreError> {
     let mut target_sections: Vec<SectionSliceTarget<'_>> = Vec::new();
     let mut seen_sec_ids = BTreeSet::new();
 
@@ -966,9 +977,14 @@ fn build_section_items(
     }
 
     let mut out = Vec::new();
+    let mut matched_count: u64 = 0;
     for target in target_sections {
         let sec = target.section;
         if !filters.matches_section(doc, sec, as_of) {
+            continue;
+        }
+        matched_count = matched_count.saturating_add(1);
+        if out.len() >= remaining_limit {
             continue;
         }
         let slice_lines = target.lines.unwrap_or_else(|| sec.span.line_span());
@@ -998,7 +1014,7 @@ fn build_section_items(
         item.excerpts = excerpts;
         out.push(item);
     }
-    Ok(out)
+    Ok((out, matched_count))
 }
 
 #[allow(clippy::too_many_arguments)] // Appends optional 1-hop relation neighbors without altering match scores.

@@ -92,15 +92,13 @@ impl FsSourceProvider {
     }
 
     fn is_inside_store_dir(&self, candidate: &Path) -> bool {
-        if let Some(canon_store) = &self.store_dir_canonical {
-            if candidate == canon_store || candidate.starts_with(canon_store) {
-                return true;
-            }
-            if let Ok(canon_cand) = fs::canonicalize(candidate)
-                && (canon_cand == *canon_store || canon_cand.starts_with(canon_store))
-            {
-                return true;
-            }
+        // Every candidate comes from an already-canonicalized bundle root with symlinks rejected,
+        // so direct prefix comparison against `store_dir_canonical` / `store_dir_raw` is exact
+        // without issuing a `realpath` syscall per file.
+        if let Some(canon_store) = &self.store_dir_canonical
+            && (candidate == canon_store || candidate.starts_with(canon_store))
+        {
+            return true;
         }
         if let Some(raw_store) = &self.store_dir_raw
             && (candidate == raw_store || candidate.starts_with(raw_store))
