@@ -10,9 +10,9 @@ use std::time::Duration;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use okf_search::{
     AccessMode, AnalysisMode, BundleConfig, BundleKey, DiagnosticsRequest, EntityId,
-    FieldNormalization, KnowledgeIndex, LookupBy, LookupRequest, OpenOptions, QueryFilters,
-    ReadRequest, ReadTarget, RelationsRequest, SearchIntent, SearchOptions, SearchRequest,
-    StatusRequest, Timestamp, TraversalDirection,
+    FieldNormalization, FreshnessMode, KnowledgeIndex, LookupBy, LookupRequest, OpenOptions,
+    QueryFilters, ReadRequest, ReadTarget, RelationsRequest, SearchIntent, SearchOptions,
+    SearchRequest, StatusRequest, Timestamp, TraversalDirection,
 };
 use okf_search_bench::{
     CorpusScale, log_resource_line, resolve_corpus_root, resolve_single_bench_scale,
@@ -177,7 +177,10 @@ fn bench_warm_lookups(
     as_of: &Timestamp,
     fixture: &QueryFixture,
 ) {
-    let svc = idx.search().with_as_of(as_of.clone());
+    let svc = idx
+        .search()
+        .with_as_of(as_of.clone())
+        .with_freshness(FreshnessMode::Unchecked);
     if let Some(ref eid) = fixture.seed_entity_id {
         let req = LookupRequest {
             by: LookupBy::EntityId,
@@ -232,7 +235,10 @@ fn bench_warm_lexical_searches(
     as_of: &Timestamp,
     fixture: &QueryFixture,
 ) {
-    let svc = idx.search().with_as_of(as_of.clone());
+    let svc = idx
+        .search()
+        .with_as_of(as_of.clone())
+        .with_freshness(FreshnessMode::Unchecked);
     let auto_q = if fixture.is_inkling {
         "virtual memory logical token blocks vLLM serving"
     } else {
@@ -310,7 +316,10 @@ fn bench_warm_positional_and_filtered(
     as_of: &Timestamp,
     fixture: &QueryFixture,
 ) {
-    let svc = idx.search().with_as_of(as_of.clone());
+    let svc = idx
+        .search()
+        .with_as_of(as_of.clone())
+        .with_freshness(FreshnessMode::Unchecked);
     let phrase_q = if fixture.is_inkling {
         "28.4 BLEU"
     } else {
@@ -380,7 +389,11 @@ fn bench_warm_graph_read_meta(
     as_of: &Timestamp,
     fixture: &QueryFixture,
 ) {
-    let svc = idx.search().with_as_of(as_of.clone());
+    let svc = idx
+        .search()
+        .with_as_of(as_of.clone())
+        .with_freshness(FreshnessMode::Unchecked);
+    let meta_svc = idx.search().with_as_of(as_of.clone());
     if let Some(ref eid) = fixture.seed_entity_id {
         let rel_1hop = RelationsRequest {
             seed_id: eid.clone(),
@@ -419,8 +432,8 @@ fn bench_warm_graph_read_meta(
     }
 
     let status_req = StatusRequest::default();
-    group.bench_function("warm_status", |b| {
-        b.iter(|| black_box(svc.status(&status_req)));
+    group.bench_function("warm_status_metadata", |b| {
+        b.iter(|| black_box(meta_svc.status(&status_req)));
     });
 
     let diag_req = DiagnosticsRequest {

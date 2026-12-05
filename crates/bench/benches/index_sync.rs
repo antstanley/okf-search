@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use okf_search::{
-    BundleConfig, BundleKey, BundleRegistration, KnowledgeIndex, MemoryIndex, OpenOptions,
-    RelativePath,
+    BundleConfig, BundleKey, BundleRegistration, DocumentInput, KnowledgeIndex, MemoryIndex,
+    OpenOptions, RelativePath,
 };
 use okf_search_bench::{
     CorpusScale, directory_disk_bytes, log_resource_line, resolve_bench_scales,
@@ -327,13 +327,18 @@ fn bench_memory_mutations(
 ) {
     let mut mem = MemoryIndex::new();
     let _ = mem.register_bundle(BundleRegistration::with_defaults(bk.clone()));
+    let mut docs = Vec::with_capacity(subset.len());
     for rel in subset {
         if let Ok(rp) = RelativePath::parse(rel)
             && let Ok(text) = fs::read_to_string(staged.path().join(rel))
         {
-            let _ = mem.upsert_document(bk, &rp, &text);
+            docs.push(DocumentInput {
+                relative_path: rp,
+                content: text,
+            });
         }
     }
+    let _ = mem.replace_bundle(bk, docs);
     let Ok(edit_rp) = RelativePath::parse("bench-edit-target.md") else {
         return;
     };
