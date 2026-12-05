@@ -898,6 +898,53 @@ fn planner_honors_auto_ranking_section_filter_and_section_owned_relation_context
     assert_eq!(rel.occurrences[0].raw_destination, "revenue.md");
 }
 
+#[test]
+fn non_concept_index_body_edit_triggers_zero_rebinds() {
+    let parser = StubOkfParser;
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").unwrap());
+    let mut store = MemoryStore::new();
+    let bk = BundleKey::parse("acme").unwrap();
+    let mut projector = Projector::new(&parser, &clock, ProjectorConfig::default());
+
+    projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[
+                MutationOp::RegisterBundle {
+                    bundle: BundleRegistration::with_defaults(bk.clone()),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("index.md").unwrap(),
+                    content: "---\nokf_version: \"0.2\"\n---\n# Root Index\n".to_owned(),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("doc.md").unwrap(),
+                    content: "---\ntype: Note\ntitle: Doc\n---\nBack to [Root](index.md).\n"
+                        .to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let rep = projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[MutationOp::UpsertDocument {
+                bundle_key: bk,
+                relative_path: RelativePath::parse("index.md").unwrap(),
+                content: "---\nokf_version: \"0.2\"\n---\n# Root Index\nEdited body.\n".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(rep.parsed_documents, 1);
+    assert_eq!(rep.rebound_documents, 0);
+    assert_eq!(rep.retained_documents, 1);
+}
+
 proptest! {
     #[test]
     fn normalize_bundle_path_never_returns_leading_slash_or_dotdot(

@@ -6,6 +6,7 @@ pub mod oracle;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -69,6 +70,130 @@ impl CorpusScale {
             Self::Full => "full",
         }
     }
+
+    /// Parses a scale label (`100`, `scale_100`, `1k`, `scale_1k`, `5k`, `scale_5k`, `full`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BenchError::Invalid`] if `raw` does not match a known scale tier.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "100" | "scale_100" => Ok(Self::Scale100),
+            "1k" | "1000" | "scale_1k" => Ok(Self::Scale1k),
+            "5k" | "5000" | "scale_5k" => Ok(Self::Scale5k),
+            "full" | "all" => Ok(Self::Full),
+            other => Err(BenchError::Invalid(format!(
+                "unknown corpus scale '{other}' (expected 100, 1k, 5k, or full)"
+            ))),
+        }
+    }
+
+    /// Recommended Criterion `sample_size` and `measurement_time` seconds per Spec 08.
+    ///
+    /// Multi-second full/5k corpus operations use `sample_size(10)` and `30s` measurement time;
+    /// sub-millisecond query groups use `sample_size(100)`.
+    #[must_use]
+    pub fn criterion_timing(self, sub_millisecond: bool) -> (usize, u64) {
+        let override_secs = std::env::var("OKF_BENCH_MEASURE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v >= 1);
+        if sub_millisecond {
+            return (100, override_secs.unwrap_or(5));
+        }
+        match self {
+            Self::Scale100 => (20, override_secs.unwrap_or(5)),
+            Self::Scale1k => (10, override_secs.unwrap_or(10)),
+            Self::Scale5k | Self::Full => (10, override_secs.unwrap_or(30)),
+        }
+    }
+}
+
+/// Resolves the benchmark scale list from `OKF_BENCH_SCALES` (comma-separated) or
+/// `OKF_BENCH_SCALE`, falling back to `defaults`.
+#[must_use]
+pub fn resolve_bench_scales(defaults: &[CorpusScale]) -> Vec<CorpusScale> {
+    if let Ok(raw) = std::env::var("OKF_BENCH_SCALES") {
+        let parsed: Vec<CorpusScale> = raw
+            .split(',')
+            .filter_map(|part| CorpusScale::parse(part).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Ok(raw) = std::env::var("OKF_BENCH_SCALE")
+        && let Ok(scale) = CorpusScale::parse(&raw)
+    {
+        return vec![scale];
+    }
+    defaults.to_vec()
+}
+
+/// Resolves a single target scale from `OKF_BENCH_SCALE` (or the last entry of
+/// `OKF_BENCH_SCALES`), falling back to `default_scale`.
+#[must_use]
+pub fn resolve_single_bench_scale(default_scale: CorpusScale) -> CorpusScale {
+    resolve_bench_scales(&[default_scale])
+        .into_iter()
+        .last()
+        .unwrap_or(default_scale)
+}
+
+/// Computes total regular-file bytes recursively under `root`, ignoring symlinks.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] on directory read failures.
+pub fn directory_disk_bytes(root: &Path) -> Result<u64> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Resolves the compiled `okf-search` CLI binary honoring `OKF_BENCH_CLI_BIN`,
+/// `CARGO_TARGET_DIR`, and the default workspace `target/` directory.
+#[must_use]
+pub fn resolve_cli_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OKF_BENCH_CLI_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let target_root = std::env::var("CARGO_TARGET_DIR").map_or_else(
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+        PathBuf::from,
+    );
+    let release = target_root.join("release/okf-search");
+    if release.is_file() {
+        return Some(release);
+    }
+    let debug = target_root.join("debug/okf-search");
+    debug.is_file().then_some(debug)
+}
+
+/// Emits a structured resource-counter line to stderr alongside Criterion output.
+pub fn log_resource_line(label: &str, detail: &str) {
+    let _ = writeln!(io::stderr().lock(), "[bench-resource] {label}: {detail}");
 }
 
 /// Resolves the benchmark corpus directory from `OKF_BENCH_CORPUS`, falling back to

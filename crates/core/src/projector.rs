@@ -1320,8 +1320,12 @@ fn compute_affected_dependents(
             ParsedEntry::Markdown { parsed, .. } => parsed.kind,
         };
         let new_title = match entry {
-            ParsedEntry::Artifact { .. } => key.relative_path.as_str(),
-            ParsedEntry::Markdown { parsed, .. } => parsed.title.as_str(),
+            ParsedEntry::Markdown { parsed, .. } if parsed.kind == DocumentKind::Concept => {
+                parsed.title.as_str()
+            }
+            ParsedEntry::Artifact { .. } | ParsedEntry::Markdown { .. } => {
+                key.relative_path.as_str()
+            }
         };
         match prev {
             None => {

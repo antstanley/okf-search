@@ -7,7 +7,8 @@
     "src/node.ts!",
     "tests/**/*.test.ts",
     "tests/**/*.worker.ts",
-    "benches/**/*.bench.ts"
+    "benches/**/*.bench.ts",
+    "benches/**/*.worker.ts"
   ],
   "project": ["src/**/*.ts!", "tests/**/*.ts", "benches/**/*.ts"],
   "ignore": ["wasm/**", "dist/**"],
