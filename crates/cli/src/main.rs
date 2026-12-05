@@ -17,7 +17,10 @@ use okf_search::{
     LookupRequest, MemoryIndex, OpenOptions, QueryFilters, QueryLimits, ReadRequest, ReadTarget,
     RelationsRequest, RelativePath, ResultContext, SearchOptions, SearchRequest,
     ShardedSnapshotOptions, SnapshotOptions, StatusRequest, StatusResult, Timestamp,
-    limits::SHARD_TARGET_RAW_BYTES_DEFAULT,
+    limits::{
+        DOCUMENT_BYTES_HARD_MAX, RESPONSE_BYTES_MAX, RESPONSE_BYTES_MIN,
+        SHARD_TARGET_RAW_BYTES_DEFAULT, WIRE_SCHEMA_VERSION,
+    },
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -255,8 +258,16 @@ fn cmd_upsert(cli: &Cli, args: &UpsertArgs, format: OutputFormat) -> Result<(), 
     let report = match open_backend(cli, true)? {
         Backend::Native(mut idx) => idx.upsert_document(&bundle_key, &rel_path, &content)?,
         Backend::Snapshot { mut index, path } => {
-            let reg = BundleRegistration::with_defaults(bundle_key.clone());
-            let _ = index.register_bundle(reg);
+            let status = index.search().status(&StatusRequest::default())?;
+            let already_registered = status
+                .context
+                .bundles
+                .iter()
+                .any(|b| b.bundle_key == bundle_key);
+            if !already_registered {
+                let reg = BundleRegistration::with_defaults(bundle_key.clone());
+                index.register_bundle(reg)?;
+            }
             let rep = index.upsert_document(&bundle_key, &rel_path, &content)?;
             let bytes = index.export_snapshot(SnapshotOptions::default())?;
             write_file_atomic(&path, &bytes)?;
@@ -481,9 +492,13 @@ fn cmd_search(
 ) -> Result<(), CliError> {
     let backend = open_backend(cli, false)?;
     let options = SearchOptions {
+        analysis: args.analysis.map(Into::into),
+        ranking: args.ranking.map(Into::into),
+        normalization: args.normalization.map(Into::into),
         phrase_gap: args.phrase_gap,
         near_window: args.near_window,
         ignore_case: args.ignore_case.then_some(true),
+        navigation_credit: args.no_navigation_credit.then_some(false),
         relation_context: args.relation_context.map(Into::into),
         context_lines: args.context_lines,
         explain: args.explain.then_some(true),
@@ -504,12 +519,19 @@ fn cmd_search(
         limits,
         as_of: as_of.clone(),
     };
-    let result = with_service(&backend, freshness, as_of, |svc| svc.search(&request))?;
+    let req_map = request_to_map(&request);
+    let mut exec_req = request;
+    if format == OutputFormat::Json {
+        let cap = json_payload_budget("search", &req_map, args.max_bytes);
+        let lim = exec_req.limits.get_or_insert_with(QueryLimits::default);
+        lim.max_bytes = Some(cap);
+    }
+    let result = with_service(&backend, freshness, as_of, |svc| svc.search(&exec_req))?;
     check_fail_if_stale(cli.fail_if_stale, &result.context)?;
     emit_result(
         format,
         "search",
-        request_to_map(&request),
+        req_map,
         CliResultPayload::Search(Box::new(result)),
     )
 }
@@ -560,12 +582,17 @@ fn cmd_read(
         max_bytes: args.max_bytes,
         as_of: as_of.clone(),
     };
-    let result = with_service(&backend, freshness, as_of, |svc| svc.read(&request))?;
+    let req_map = request_to_map(&request);
+    let mut exec_req = request;
+    if format == OutputFormat::Json {
+        exec_req.max_bytes = Some(json_payload_budget("read", &req_map, args.max_bytes));
+    }
+    let result = with_service(&backend, freshness, as_of, |svc| svc.read(&exec_req))?;
     check_fail_if_stale(cli.fail_if_stale, &result.context)?;
     emit_result(
         format,
         "read",
-        request_to_map(&request),
+        req_map,
         CliResultPayload::Read(Box::new(result)),
     )
 }
@@ -736,7 +763,7 @@ fn build_filters(args: &FilterArgs) -> Result<Option<QueryFilters>, CliError> {
         tags_all: args.tags_all.clone(),
         lifecycle_statuses: args.lifecycle_statuses.clone(),
         trust_tiers: args.trust_tiers.iter().copied().map(Into::into).collect(),
-        verification_valid: None,
+        verification_valid: args.verification_valid,
         staleness: args.staleness.iter().copied().map(Into::into).collect(),
     };
     let is_empty = filters == QueryFilters::default();
@@ -753,11 +780,29 @@ fn read_upsert_content(args: &UpsertArgs) -> Result<String, CliError> {
         });
     }
     if args.stdin {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf).map_err(|e| {
-            CliError::operational(ErrorCode::IoError, format!("failed reading stdin: {e}"))
-        })?;
-        return Ok(buf);
+        let cap_plus_one = DOCUMENT_BYTES_HARD_MAX.saturating_add(1);
+        let mut raw = Vec::new();
+        io::stdin()
+            .take(cap_plus_one)
+            .read_to_end(&mut raw)
+            .map_err(|e| {
+                CliError::operational(ErrorCode::IoError, format!("failed reading stdin: {e}"))
+            })?;
+        let read_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        if read_len > DOCUMENT_BYTES_HARD_MAX {
+            return Err(CliError::usage(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "stdin document exceeds DOCUMENT_BYTES_HARD_MAX ({DOCUMENT_BYTES_HARD_MAX})"
+                ),
+            ));
+        }
+        return String::from_utf8(raw).map_err(|e| {
+            CliError::usage(
+                ErrorCode::InvalidRequest,
+                format!("stdin document is not valid UTF-8: {e}"),
+            )
+        });
     }
     Err(CliError::usage(
         ErrorCode::InvalidRequest,
@@ -848,6 +893,26 @@ fn request_to_map<T: serde::Serialize>(req: &T) -> Map<String, Value> {
     match serde_json::to_value(req) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
+    }
+}
+
+/// Computes inner payload `max_bytes` leaving room for the outer `CliEnvelope` wrapper so
+/// compact JSON output never exceeds `RESPONSE_BYTES_MAX`.
+fn json_payload_budget(command: &str, request: &Map<String, Value>, user_cap: Option<u64>) -> u64 {
+    let shell = json!({
+        "schema_version": WIRE_SCHEMA_VERSION,
+        "command": command,
+        "request": request,
+        "result": null,
+    });
+    let overhead =
+        serde_json::to_vec(&shell).map_or(256, |v| u64::try_from(v.len()).unwrap_or(256));
+    let max_inner = RESPONSE_BYTES_MAX
+        .saturating_sub(overhead)
+        .max(RESPONSE_BYTES_MIN);
+    match user_cap {
+        Some(requested) => requested.min(max_inner),
+        None => max_inner,
     }
 }
 

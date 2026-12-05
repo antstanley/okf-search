@@ -1,5 +1,7 @@
 //! OKF v0.2 conformance checks and bounded diagnostic constructors.
 
+use std::collections::BTreeSet;
+
 use okf_search_core::{ParsedHeading, ParsedSourceDecl};
 use okf_search_types::{
     Diagnostic, DiagnosticSeverity, DocumentKind, Frontmatter, SourceSpan, limits,
@@ -145,11 +147,13 @@ fn check_unresolved_citations(
     max_diagnostics: usize,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let unique_ids: BTreeSet<&str> = source_decls
+        .iter()
+        .filter(|s| !s.duplicate_id)
+        .filter_map(|s| s.source_id.as_deref())
+        .collect();
     for &(label, span) in footnote_ref_labels {
-        let uniquely_matched = source_decls
-            .iter()
-            .any(|s| !s.duplicate_id && s.source_id.as_deref() == Some(label));
-        if !uniquely_matched {
+        if !unique_ids.contains(label) {
             push_diag(
                 diagnostics,
                 max_diagnostics,

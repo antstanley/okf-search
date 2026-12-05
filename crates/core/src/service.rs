@@ -16,7 +16,7 @@ use crate::body_index::BodyIndex;
 use crate::error::CoreError;
 use crate::evidence::{EvidenceContext, identity_map_key, merge_changed_paths};
 use crate::filters::CompiledFilters;
-use crate::id_gen::content_hash_bytes;
+use crate::id_gen::{content_hash_bytes, edge_id};
 use crate::metadata_index::MetadataIndex;
 use crate::payload::{
     fit_diagnostics_result, fit_lookup_result, fit_read_result, fit_relations_result,
@@ -122,8 +122,16 @@ impl QueryEngine {
             ));
         }
 
-        let total_matches = if budget.is_truncated() {
-            CountPrecision::AtLeast { value: total }
+        let meta_unloaded = context
+            .shard_state
+            .as_ref()
+            .is_some_and(|ss| ss.unloaded_roles.contains(&ShardRole::Meta));
+        let total_matches = if budget.is_truncated() || meta_unloaded {
+            if total == 0 {
+                CountPrecision::Unknown
+            } else {
+                CountPrecision::AtLeast { value: total }
+            }
         } else {
             CountPrecision::Exact { value: total }
         };
@@ -169,13 +177,21 @@ impl QueryEngine {
             SearchIntent::Phrase | SearchIntent::Near | SearchIntent::Literal
         );
         if needs_source {
-            ensure_sharded_source_available(&context)?;
+            ensure_sharded_source_available(&context, snapshot.state(), qctx.source)?;
         }
+
+        let required_roles = if needs_source {
+            &[ShardRole::Meta, ShardRole::Regions, ShardRole::Source][..]
+        } else {
+            &[ShardRole::Meta, ShardRole::Regions][..]
+        };
+        let mut extra_truncations = Vec::new();
+        append_unloaded_shard_truncation(&context, required_roles, &mut extra_truncations);
 
         let meta = MetadataIndex::build(snapshot.state());
         let body = BodyIndex::build(snapshot.state());
         let evidence = EvidenceContext::new(snapshot.as_ref(), qctx.source);
-        let mut result = execute_search(
+        execute_search(
             request,
             snapshot.as_ref(),
             &meta,
@@ -187,15 +203,8 @@ impl QueryEngine {
             &mut budget,
             limit,
             max_bytes,
-        )?;
-
-        let required_roles = if needs_source {
-            &[ShardRole::Meta, ShardRole::Regions, ShardRole::Source][..]
-        } else {
-            &[ShardRole::Meta, ShardRole::Regions][..]
-        };
-        append_unloaded_shard_truncation(&result.context, required_roles, &mut result.truncations);
-        Ok(result)
+            extra_truncations,
+        )
     }
 
     /// Executes bounded authored graph traversal (`relations`) from an exact `EntityId`.
@@ -289,7 +298,7 @@ impl QueryEngine {
             &mut budget,
             false,
         )?;
-        ensure_sharded_source_available(&context)?;
+        // Per-document source availability is checked below so lazy single-bucket source shards work.
 
         let meta = MetadataIndex::build(snapshot.state());
         let state = snapshot.state();
@@ -448,6 +457,7 @@ impl QueryEngine {
         let total = u64::try_from(matched.len()).unwrap_or(u64::MAX);
         let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut truncations = budget.truncations();
+        append_unloaded_shard_truncation(&context, &[ShardRole::Meta], &mut truncations);
         if matched.len() > limit_usize {
             let omitted = u64::try_from(matched.len().saturating_sub(limit_usize)).unwrap_or(1);
             matched.truncate(limit_usize);
@@ -459,10 +469,23 @@ impl QueryEngine {
             ));
         }
 
+        let meta_unloaded = context
+            .shard_state
+            .as_ref()
+            .is_some_and(|ss| ss.unloaded_roles.contains(&ShardRole::Meta));
+        let total_diagnostics = if meta_unloaded || budget.is_truncated() {
+            if total == 0 {
+                CountPrecision::Unknown
+            } else {
+                CountPrecision::AtLeast { value: total }
+            }
+        } else {
+            CountPrecision::Exact { value: total }
+        };
         let mut result = DiagnosticsResult {
             context,
             diagnostics: matched,
-            total_diagnostics: CountPrecision::Exact { value: total },
+            total_diagnostics,
             truncations,
         };
         fit_diagnostics_result(&mut result, limits::RESPONSE_BYTES_MAX)?;
@@ -660,8 +683,8 @@ fn inspect_freshness(
 
     for (key, doc) in &state.documents {
         let Some(stat) = source.stat_file(&key.bundle_key, &key.relative_path)? else {
-            // If there is no filesystem source attached at all (e.g. NullSourceProvider), skip.
-            if doc.modified_at.is_some() {
+            // If this bundle has a live filesystem root (or recorded mtime), absence means deletion.
+            if source.has_bundle(&key.bundle_key) || doc.modified_at.is_some() {
                 changed.insert(identity_map_key(key));
             }
             continue;
@@ -673,22 +696,22 @@ fn inspect_freshness(
             continue;
         }
         if mode == FreshnessMode::Content && doc.record.kind != DocumentKind::Artifact {
-            if !budget.try_consume_source_file() || !budget.try_consume_source_bytes(stat.byte_len)
-            {
-                break;
-            }
             let read = source.read_bytes_bounded(
                 &key.bundle_key,
                 &key.relative_path,
                 limits::DOCUMENT_BYTES_HARD_MAX,
                 budget,
             )?;
-            if let SourceRead::Bytes { bytes, .. } = read {
-                if content_hash_bytes(&bytes) != doc.record.source_hash {
+            match read {
+                SourceRead::BudgetExceeded => break,
+                SourceRead::Bytes { bytes, .. } => {
+                    if content_hash_bytes(&bytes) != doc.record.source_hash {
+                        changed.insert(identity_map_key(key));
+                    }
+                }
+                SourceRead::NotFound | SourceRead::Oversized { .. } => {
                     changed.insert(identity_map_key(key));
                 }
-            } else {
-                changed.insert(identity_map_key(key));
             }
         }
     }
@@ -698,12 +721,28 @@ fn inspect_freshness(
     Ok(report)
 }
 
-fn ensure_sharded_source_available(context: &ResultContext) -> Result<(), CoreError> {
+fn ensure_sharded_source_available(
+    context: &ResultContext,
+    state: &crate::ports::GenerationState,
+    source: &dyn SourceProvider,
+) -> Result<(), CoreError> {
     if let Some(ref ss) = context.shard_state
         && ss.unloaded_roles.contains(&ShardRole::Source)
     {
         return Err(CoreError::SourceUnavailable {
             message: "required source shards are not loaded in sharded snapshot".to_owned(),
+        });
+    }
+    let missing_source = state.documents.iter().any(|(key, doc)| {
+        doc.record.kind != DocumentKind::Artifact
+            && doc.source_text.is_none()
+            && !source.has_bundle(&key.bundle_key)
+    });
+    if missing_source {
+        return Err(CoreError::SourceUnavailable {
+            message:
+                "positional/literal query requires source text that is absent from this snapshot"
+                    .to_owned(),
         });
     }
     Ok(())
@@ -790,6 +829,38 @@ fn collect_doc_items(
     items
 }
 
+type AdjacencyMap<'a> = BTreeMap<&'a str, Vec<&'a RelationEdge>>;
+
+fn build_adjacency_maps(
+    state: &crate::ports::GenerationState,
+) -> (AdjacencyMap<'_>, AdjacencyMap<'_>) {
+    let mut out_adj: AdjacencyMap<'_> = BTreeMap::new();
+    let mut in_adj: AdjacencyMap<'_> = BTreeMap::new();
+    for doc in state.documents.values() {
+        for edge in &doc.edges {
+            out_adj.entry(edge.from_id.as_str()).or_default().push(edge);
+            if let Some(ref to_id) = edge.to_id {
+                in_adj.entry(to_id.as_str()).or_default().push(edge);
+            }
+        }
+    }
+    (out_adj, in_adj)
+}
+
+fn edge_matches_request_filters(edge: &RelationEdge, request: &RelationsRequest) -> bool {
+    if !request.kinds.is_empty() && !request.kinds.contains(&edge.kind) {
+        return false;
+    }
+    if !request.field_roles.is_empty()
+        && edge
+            .field_role
+            .is_none_or(|r| !request.field_roles.contains(&r))
+    {
+        return false;
+    }
+    request.target_states.is_empty() || request.target_states.contains(&edge.target_state)
+}
+
 #[allow(clippy::too_many_arguments)] // Bounded BFS traversal respecting node, examined-edge, returned-edge, and occurrence caps.
 fn traverse_graph(
     state: &crate::ports::GenerationState,
@@ -801,11 +872,7 @@ fn traverse_graph(
     as_of: &Timestamp,
     budget: &mut WorkBudget,
 ) -> (Vec<SearchItem>, Vec<RelationEdge>, Vec<ReferenceOccurrence>) {
-    let all_edges: Vec<&RelationEdge> = state
-        .documents
-        .values()
-        .flat_map(|d| d.edges.iter())
-        .collect();
+    let (out_adj, in_adj) = build_adjacency_maps(state);
     let mut visited: BTreeSet<EntityId> = BTreeSet::new();
     let mut frontier: VecDeque<(EntityId, u32)> = VecDeque::new();
     visited.insert(request.seed_id.clone());
@@ -818,7 +885,21 @@ fn traverse_graph(
         if hop >= max_depth {
             continue;
         }
-        for edge in &all_edges {
+        let mut incident: Vec<(&RelationEdge, bool)> = Vec::new();
+        if matches!(
+            direction,
+            TraversalDirection::Out | TraversalDirection::Both
+        ) && let Some(edges) = out_adj.get(current_id.as_str())
+        {
+            incident.extend(edges.iter().map(|&e| (e, true)));
+        }
+        if matches!(direction, TraversalDirection::In | TraversalDirection::Both)
+            && let Some(edges) = in_adj.get(current_id.as_str())
+        {
+            incident.extend(edges.iter().map(|&e| (e, false)));
+        }
+
+        for (edge, touches_out) in incident {
             if budget.edges >= budget.limits.edges_max {
                 budget.record_truncation(
                     TruncationKind::Edges,
@@ -828,29 +909,18 @@ fn traverse_graph(
                 );
                 break;
             }
-            let touches_out = edge.from_id == current_id;
-            let touches_in = edge.to_id.as_ref() == Some(&current_id);
-            let dir_ok = match direction {
-                TraversalDirection::Out => touches_out,
-                TraversalDirection::In => touches_in,
-                TraversalDirection::Both => touches_out || touches_in,
-            };
-            if !dir_ok {
-                continue;
-            }
             budget.edges = budget.edges.saturating_add(1);
-            if !request.kinds.is_empty() && !request.kinds.contains(&edge.kind) {
+            if !edge_matches_request_filters(edge, request) {
                 continue;
             }
-            if !request.field_roles.is_empty()
-                && edge
-                    .field_role
-                    .is_none_or(|r| !request.field_roles.contains(&r))
-            {
-                continue;
-            }
-            if !request.target_states.is_empty()
-                && !request.target_states.contains(&edge.target_state)
+            let next_id = if touches_out {
+                edge.to_id.clone()
+            } else {
+                Some(edge.from_id.clone())
+            };
+            if let Some(ref nid) = next_id
+                && nid != &request.seed_id
+                && !entity_matches_filters(nid, state, meta, filters, as_of)
             {
                 continue;
             }
@@ -865,14 +935,9 @@ fn traverse_graph(
                         "returned edge cap reached",
                     );
                 } else {
-                    returned_edges.push((*edge).clone());
+                    returned_edges.push(edge.clone());
                 }
             }
-            let next_id = if touches_out {
-                edge.to_id.clone()
-            } else {
-                Some(edge.from_id.clone())
-            };
             if let Some(nid) = next_id
                 && !visited.contains(&nid)
             {
@@ -893,8 +958,30 @@ fn traverse_graph(
     }
 
     let nodes = materialize_visited_nodes(&visited, state, meta, filters, as_of);
-    let occurrences = collect_edge_occurrences(state, &returned_edges, budget);
+    let occurrences = collect_edge_occurrences(state, meta, &returned_edges, budget);
     (nodes, returned_edges, occurrences)
+}
+
+fn entity_matches_filters(
+    eid: &EntityId,
+    state: &crate::ports::GenerationState,
+    meta: &MetadataIndex,
+    filters: &CompiledFilters,
+    as_of: &Timestamp,
+) -> bool {
+    let Some(doc_key) = meta.doc_by_entity_id(eid) else {
+        // Non-document entities such as `src_...` declarations have no independent node filters;
+        // check their owning document's filter eligibility instead.
+        return true;
+    };
+    let Some(doc) = state.documents.get(doc_key) else {
+        return false;
+    };
+    if let Some(sec) = doc.sections.iter().find(|s| s.id.as_str() == eid.as_str()) {
+        filters.matches_section(doc, sec, as_of)
+    } else {
+        filters.matches_document(doc, as_of)
+    }
 }
 
 fn materialize_visited_nodes(
@@ -915,15 +1002,23 @@ fn materialize_visited_nodes(
 
 fn collect_edge_occurrences(
     state: &crate::ports::GenerationState,
+    meta: &MetadataIndex,
     returned_edges: &[RelationEdge],
     budget: &mut WorkBudget,
 ) -> Vec<ReferenceOccurrence> {
     let mut occurrences = Vec::new();
-    let edge_keys: BTreeSet<(&str, Option<&str>)> = returned_edges
-        .iter()
-        .map(|e| (e.from_id.as_str(), e.to_id.as_ref().map(EntityId::as_str)))
-        .collect();
-    for doc in state.documents.values() {
+    let returned_edge_ids: BTreeSet<&str> = returned_edges.iter().map(|e| e.id.as_str()).collect();
+    let mut owner_docs: BTreeSet<&DocumentKey> = BTreeSet::new();
+    for edge in returned_edges {
+        if let Some(dk) = meta.doc_by_entity_id(&edge.from_id) {
+            owner_docs.insert(dk);
+        }
+    }
+
+    for dk in owner_docs {
+        let Some(doc) = state.documents.get(dk) else {
+            continue;
+        };
         for occ in &doc.occurrences {
             if budget.occurrences >= budget.limits.occurrences_max {
                 budget.record_truncation(
@@ -932,13 +1027,15 @@ fn collect_edge_occurrences(
                     Some(1),
                     "occurrence scan cap reached",
                 );
-                break;
+                return occurrences;
             }
-            let pair = (
-                occ.owner_id.as_str(),
-                occ.resolution.target_id.as_ref().map(EntityId::as_str),
+            let rel_kind = crate::ports::relation_kind_for_occurrence(occ.kind);
+            let target_key = occ.resolution.target_id.as_ref().map_or_else(
+                || format!("{:?}:{}", occ.resolution.state, occ.raw_destination),
+                |id| id.as_str().to_owned(),
             );
-            if edge_keys.contains(&pair) {
+            let occ_edge_id = edge_id(&occ.owner_id, rel_kind, occ.field_role, &target_key);
+            if returned_edge_ids.contains(occ_edge_id.as_str()) {
                 budget.occurrences = budget.occurrences.saturating_add(1);
                 occurrences.push(occ.clone());
             }

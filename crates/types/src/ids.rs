@@ -143,12 +143,17 @@ impl RelativePath {
     #[must_use]
     pub fn concept_key(&self) -> &str {
         assert_ne!(self.0, "");
-        let key = self
+        let stripped = self
             .0
             .strip_suffix(".md")
-            .or_else(|| self.0.strip_suffix(".markdown"))
-            .unwrap_or(&self.0);
+            .or_else(|| self.0.strip_suffix(".markdown"));
+        // Hidden dotfiles literally named `.md` or `dir/.md` have no non-empty stem before the dot.
+        let key = match stripped {
+            Some(prefix) if !prefix.is_empty() && !prefix.ends_with('/') => prefix,
+            _ => &self.0,
+        };
         assert_ne!(key, "");
+        assert!(!key.ends_with('/'));
         key
     }
 

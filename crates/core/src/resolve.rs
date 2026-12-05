@@ -260,6 +260,10 @@ fn apply_frontmatter_fallback(
 ) -> ResolutionOutcome {
     assert!(ctx.is_frontmatter_path);
     assert!(ctx.compat_root_fallback);
+    // Never bypass an excluded document-relative target via root fallback.
+    if primary.resolution.state == TargetState::Excluded {
+        return primary;
+    }
     let fallback = resolve_relative_to_base(
         ctx,
         raw_destination,
@@ -283,6 +287,12 @@ fn apply_frontmatter_fallback(
         primary
             .negative_candidates
             .extend(fallback.positive_targets);
+        primary
+            .negative_candidates
+            .extend(fallback.negative_candidates);
+        primary
+            .directory_index_deps
+            .extend(fallback.directory_index_deps);
         return primary;
     }
     if fallback.resolution.state == TargetState::Resolved
@@ -293,11 +303,17 @@ fn apply_frontmatter_fallback(
         chosen
             .negative_candidates
             .extend(primary.negative_candidates);
+        chosen
+            .directory_index_deps
+            .extend(primary.directory_index_deps);
         return chosen;
     }
     primary
         .negative_candidates
         .extend(fallback.negative_candidates);
+    primary
+        .directory_index_deps
+        .extend(fallback.directory_index_deps);
     primary
 }
 
@@ -566,7 +582,14 @@ fn resolve_directory_target(
         } else {
             Vec::new()
         },
-        negative_candidates: vec![dir_index.clone()],
+        negative_candidates: {
+            let mut neg = vec![dir_index.clone()];
+            // Record missing directory path so creating any file under `normalized_dir/` rebinds `Missing -> Directory`.
+            if !dir_exists && !normalized_dir.is_empty() {
+                neg.push(normalized_dir.to_owned());
+            }
+            neg
+        },
         directory_index_deps: vec![dir_index],
         diagnostic: None,
     }

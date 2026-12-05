@@ -32,8 +32,29 @@ export const RelativePathSchema = v.pipe(
   v.string(),
   v.minLength(1),
   v.maxLength(4096),
-  v.check((s) => !s.startsWith('/') && !s.endsWith('/') && !s.includes('\\') && !s.includes('\0')),
+  v.check(
+    (s) =>
+      !s.startsWith('/') &&
+      !s.endsWith('/') &&
+      !s.includes('\\') &&
+      !s.includes('\0') &&
+      !s.includes('//') &&
+      s.split('/').every((seg) => seg.length > 0 && seg !== '.' && seg !== '..'),
+  ),
 );
+
+/** Returns `true` if `fileName` is a single safe local `.osns` shard filename without traversal. */
+export function isSafeShardFileName(fileName: string): boolean {
+  return (
+    fileName.length > 0 &&
+    !fileName.includes('/') &&
+    !fileName.includes('\\') &&
+    !fileName.includes(':') &&
+    fileName !== '.' &&
+    fileName !== '..' &&
+    fileName.endsWith('.osns')
+  );
+}
 
 const EntityIdSchema = v.pipe(v.string(), v.regex(/^(doc|con|sec|src|fn|occ|edg)_[0-9a-f]{32}$/));
 
@@ -65,7 +86,7 @@ export type ErrorCode = v.InferOutput<typeof ErrorCodeSchema>;
 export const ErrorEnvelopeSchema = v.object({
   code: ErrorCodeSchema,
   message: NonEmptyStringSchema,
-  details: v.optional(v.record(v.string(), v.unknown())),
+  details: v.optional(v.nullable(v.record(v.string(), v.unknown()))),
 });
 export type ErrorEnvelope = v.InferOutput<typeof ErrorEnvelopeSchema>;
 

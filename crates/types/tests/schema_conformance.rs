@@ -700,6 +700,29 @@ fn boundary_validation_positive_and_negative_space() {
     assert_eq!(valid_path.file_name(), "gross-margin.md");
     assert_eq!(valid_path.file_stem(), "gross-margin");
 
+    // Hidden dotfiles named `.md` / `dir/.md` / `.markdown` must never panic in `concept_key()`.
+    let dot_md = RelativePath::parse(".md").unwrap();
+    assert_eq!(dot_md.concept_key(), ".md");
+    let nested_dot_md = RelativePath::parse("dir/.md").unwrap();
+    assert_eq!(nested_dot_md.concept_key(), "dir/.md");
+    let dot_markdown = RelativePath::parse(".markdown").unwrap();
+    assert_eq!(dot_markdown.concept_key(), ".markdown");
+
+    // Untrusted VersionVector with version 0 must return false instead of panicking.
+    let current = VersionVector::current();
+    let mut zero_store = current.clone();
+    zero_store.store_format = 0;
+    assert!(!current.is_store_compatible(&zero_store));
+    let mut zero_snap = current.clone();
+    zero_snap.snapshot_format = 0;
+    assert!(!current.is_snapshot_compatible(&zero_snap));
+
+    // ReadTarget variants reject unknown fields per JSON schema `additionalProperties: false`.
+    let bad_target: Result<ReadTarget, _> = serde_json::from_str(
+        r#"{"entity_id":"con_00000000000000000000000000000000","extra":true}"#,
+    );
+    assert!(bad_target.is_err());
+
     assert!(ContentHash::parse(format!("blake3:{}", "a".repeat(63))).is_err());
     assert!(ContentHash::parse(format!("blake3:{}", "a".repeat(64))).is_ok());
     assert!(ContentHash::parse(format!("blake3:{}", "a".repeat(65))).is_err());

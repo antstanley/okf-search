@@ -9,7 +9,7 @@ use okf_search_types::{
 
 use crate::analyzer::{tokenize_identifiers, tokenize_split};
 use crate::metadata_index::required_term_count;
-use crate::ports::{GenerationState, WorkBudget};
+use crate::ports::{GenerationState, RegionTerms, WorkBudget};
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
@@ -60,63 +60,68 @@ pub struct BodyIndex {
     ident_postings: BTreeMap<String, Vec<RegionPosting>>,
 }
 
+/// Pre-analyzes every `SourceRegion` slice in `text` into compact split and identifier term maps.
+#[must_use]
+pub fn analyze_regions(regions: &[SourceRegion], text: &str) -> Vec<RegionTerms> {
+    let mut out = Vec::with_capacity(regions.len());
+    for region in regions {
+        let start = usize::try_from(region.span.byte_start).unwrap_or(text.len());
+        let end = usize::try_from(region.span.byte_end).unwrap_or(text.len());
+        if start >= end
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            out.push(RegionTerms::default());
+            continue;
+        }
+        out.push(analyze_region_slice(&text[start..end]));
+    }
+    assert_eq!(out.len(), regions.len());
+    out
+}
+
+fn analyze_region_slice(slice: &str) -> RegionTerms {
+    let split_tokens = tokenize_split(slice);
+    let token_len = u32::try_from(split_tokens.len()).unwrap_or(u32::MAX);
+    let mut split_tf: BTreeMap<String, u16> = BTreeMap::new();
+    for tok in split_tokens {
+        let count = split_tf.entry(tok.text).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    let mut ident_tf: BTreeMap<String, u16> = BTreeMap::new();
+    for tok in tokenize_identifiers(slice) {
+        let count = ident_tf.entry(tok.text).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    RegionTerms {
+        token_len,
+        split_tf,
+        ident_tf,
+    }
+}
+
 impl BodyIndex {
-    /// Builds a `BodyIndex` from all documents and retained source texts in `state`.
+    /// Builds a `BodyIndex` from pre-analyzed `region_terms` (falling back to `source_text` when
+    /// `region_terms` was not populated), enabling Stage-2 sharded search without `source` shards.
     #[must_use]
     pub fn build(state: &GenerationState) -> Self {
         let mut idx = Self::default();
         let mut total_tokens: u64 = 0;
 
         for (doc_key, doc) in &state.documents {
-            let Some(ref text) = doc.source_text else {
+            if doc.regions.is_empty() {
                 continue;
-            };
-            for region in &doc.regions {
-                let start = usize::try_from(region.span.byte_start).unwrap_or(text.len());
-                let end = usize::try_from(region.span.byte_end).unwrap_or(text.len());
-                if start >= end
-                    || end > text.len()
-                    || !text.is_char_boundary(start)
-                    || !text.is_char_boundary(end)
-                {
-                    continue;
+            }
+            if doc.region_terms.len() == doc.regions.len() {
+                for (region, terms) in doc.regions.iter().zip(&doc.region_terms) {
+                    idx.insert_region_terms(doc_key, region, terms, &mut total_tokens);
                 }
-                let slice = &text[start..end];
-                let region_idx = u32::try_from(idx.regions.len()).unwrap_or(u32::MAX);
-                let split_tokens = tokenize_split(slice);
-                let token_len = u32::try_from(split_tokens.len()).unwrap_or(u32::MAX);
-                total_tokens = total_tokens.saturating_add(u64::from(token_len));
-
-                let mut split_tf: BTreeMap<String, u16> = BTreeMap::new();
-                for tok in split_tokens {
-                    let count = split_tf.entry(tok.text).or_insert(0);
-                    *count = count.saturating_add(1);
+            } else if let Some(ref text) = doc.source_text {
+                let computed = analyze_regions(&doc.regions, text);
+                for (region, terms) in doc.regions.iter().zip(&computed) {
+                    idx.insert_region_terms(doc_key, region, terms, &mut total_tokens);
                 }
-                for (term, tf) in split_tf {
-                    idx.split_postings
-                        .entry(term)
-                        .or_default()
-                        .push(RegionPosting { region_idx, tf });
-                }
-
-                let mut ident_tf: BTreeMap<String, u16> = BTreeMap::new();
-                for tok in tokenize_identifiers(slice) {
-                    let count = ident_tf.entry(tok.text).or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                for (term, tf) in ident_tf {
-                    idx.ident_postings
-                        .entry(term)
-                        .or_default()
-                        .push(RegionPosting { region_idx, tf });
-                }
-
-                idx.regions.push(IndexedRegionMeta {
-                    doc_key: doc_key.clone(),
-                    owner_id: region.owner_id.clone(),
-                    region: region.clone(),
-                    token_len,
-                });
             }
         }
 
@@ -125,6 +130,38 @@ impl BodyIndex {
         idx.avg_region_len = (f64::from(tot_u32) / f64::from(n)).max(1.0);
         assert!(idx.avg_region_len >= 1.0);
         idx
+    }
+
+    fn insert_region_terms(
+        &mut self,
+        doc_key: &DocumentKey,
+        region: &SourceRegion,
+        terms: &RegionTerms,
+        total_tokens: &mut u64,
+    ) {
+        if terms.token_len == 0 && terms.split_tf.is_empty() && terms.ident_tf.is_empty() {
+            return;
+        }
+        let region_idx = u32::try_from(self.regions.len()).unwrap_or(u32::MAX);
+        *total_tokens = total_tokens.saturating_add(u64::from(terms.token_len));
+        for (term, &tf) in &terms.split_tf {
+            self.split_postings
+                .entry(term.clone())
+                .or_default()
+                .push(RegionPosting { region_idx, tf });
+        }
+        for (term, &tf) in &terms.ident_tf {
+            self.ident_postings
+                .entry(term.clone())
+                .or_default()
+                .push(RegionPosting { region_idx, tf });
+        }
+        self.regions.push(IndexedRegionMeta {
+            doc_key: doc_key.clone(),
+            owner_id: region.owner_id.clone(),
+            region: region.clone(),
+            token_len: terms.token_len,
+        });
     }
 
     /// Returns candidate `DocumentKey`s whose body contains every specified whole lexeme

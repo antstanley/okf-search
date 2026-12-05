@@ -142,11 +142,16 @@ pub(crate) fn read_sharded_bundle(dir: &Path) -> Result<(Vec<u8>, Vec<Vec<u8>>),
 }
 
 fn safe_child_path(dir: &Path, file_name: &str) -> Result<PathBuf, CliError> {
+    let has_osns_ext = Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("osns"));
     if file_name.is_empty()
         || file_name.contains('/')
         || file_name.contains('\\')
+        || file_name.contains(':')
         || file_name == "."
         || file_name == ".."
+        || !has_osns_ext
     {
         return Err(CliError::operational(
             ErrorCode::CorruptSnapshot,

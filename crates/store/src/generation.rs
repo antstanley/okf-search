@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use okf_search_core::dependencies::{DependencyRecord, ReverseDependencyIndex};
 use okf_search_core::{
     CoreError, DependencyLookup, DocumentFacts, FactRetention, FileManifestEntry, GenerationState,
-    IndexManifestHeader, IndexSnapshot, IndexStore, IndexedDocument, PublishOutcome, WriteBatch,
+    IndexManifestHeader, IndexSnapshot, IndexStore, IndexedDocument, PublishOutcome, RegionTerms,
+    WriteBatch,
 };
 use okf_search_types::limits::{POINTER_SELECT_RETRIES_MAX, STORE_FORMAT_VERSION};
 use okf_search_types::{
@@ -139,6 +140,8 @@ struct ShardPackPayload {
 #[serde(deny_unknown_fields)]
 struct SourcePackPayload {
     regions: Vec<SourceRegion>,
+    #[serde(default)]
+    region_terms: Vec<RegionTerms>,
     source_text: Option<String>,
 }
 
@@ -177,6 +180,7 @@ pub struct NativeStore {
     #[cfg(test)]
     fail_post_rename_sync: bool,
     current_pointer: Option<CurrentPointer>,
+    pinned_lease: Option<SharedLeaseGuard>,
     summary: Option<IndexGeneration>,
     manifest: Option<IndexManifestHeader>,
     tables: Option<TablesManifest>,
@@ -214,6 +218,7 @@ impl NativeStore {
             #[cfg(test)]
             fail_post_rename_sync: false,
             current_pointer: None,
+            pinned_lease: None,
             summary: None,
             manifest: None,
             tables: None,
@@ -262,6 +267,7 @@ impl NativeStore {
             "loaded native store generation"
         );
         self.current_pointer = Some(verified.pointer);
+        self.pinned_lease = Some(verified.lease);
         self.summary = Some(verified.summary);
         self.manifest = Some(verified.manifest);
         self.tables = Some(verified.tables);
@@ -272,6 +278,7 @@ impl NativeStore {
 
     fn clear_cached_state(&mut self) {
         self.current_pointer = None;
+        self.pinned_lease = None;
         self.summary = None;
         self.manifest = None;
         self.tables = None;
@@ -339,8 +346,22 @@ impl NativeStore {
                 "objects.json",
             )?;
             let doc_refs = materialize_doc_table(&self.root.join("objects"), &tables)?;
-            assert_eq!(summary.generation_id, ptr.generation_id);
-            assert_eq!(manifest.generation_id, ptr.generation_id);
+            if summary.generation_id != ptr.generation_id {
+                return Err(CoreError::CorruptStore {
+                    message: format!(
+                        "summary.json generation_id '{}' does not match CURRENT '{}'",
+                        summary.generation_id, ptr.generation_id
+                    ),
+                });
+            }
+            if manifest.generation_id != ptr.generation_id {
+                return Err(CoreError::CorruptStore {
+                    message: format!(
+                        "manifest.json generation_id '{}' does not match CURRENT '{}'",
+                        manifest.generation_id, ptr.generation_id
+                    ),
+                });
+            }
             return Ok(VerifiedGeneration {
                 pointer: ptr,
                 lease,
@@ -438,7 +459,7 @@ impl NativeStore {
         ensure_object_dirs(&objects_root)?;
 
         let mut next_state = batch.state;
-        let gen_id = allocate_generation_id(&next_state.generation.created_at);
+        let gen_id = allocate_generation_id(&self.root, &next_state.generation.created_at)?;
         next_state.generation.generation_id = gen_id.clone();
 
         let (next_doc_refs, mut objects_written) = write_document_packs(
@@ -471,6 +492,13 @@ impl NativeStore {
             prev_gen_id.clone(),
         )?;
         self.commit_current_pointer(&pointer)?;
+        // Switch writer's own pinned lease to the newly committed generation BEFORE GC reclaim.
+        let new_lease_path = self
+            .root
+            .join("generations")
+            .join(gen_id.as_str())
+            .join("lease");
+        self.pinned_lease = SharedLeaseGuard::acquire_existing(&new_lease_path).ok();
         self.reclaim_old_generations(&gen_id, prev_gen_id.as_ref());
 
         // Update cached in-memory state after durable commit.
@@ -565,24 +593,39 @@ impl IndexStore for NativeStore {
                     .to_owned(),
             });
         }
-        let current_path = self.root.join("CURRENT");
-        if !current_path.exists() {
+        let (Some(ptr), Some(summary), Some(manifest)) = (
+            self.current_pointer.as_ref(),
+            self.summary.as_ref(),
+            self.manifest.as_ref(),
+        ) else {
             return Err(CoreError::NotIndexed {
                 message: "native store has no committed generation yet".to_owned(),
             });
-        }
-        let verified = self.select_and_verify_current()?;
+        };
+        let lease_path = self
+            .root
+            .join("generations")
+            .join(ptr.generation_id.as_str())
+            .join("lease");
+        let lease = SharedLeaseGuard::acquire_existing(&lease_path).map_err(|e| {
+            CoreError::CorruptStore {
+                message: format!(
+                    "failed acquiring shared lease for pinned generation '{}': {e}",
+                    ptr.generation_id
+                ),
+            }
+        })?;
         let objects_root = self.root.join("objects");
-        let documents = load_indexed_documents(&objects_root, &verified.doc_refs)?;
+        let documents = load_indexed_documents(&objects_root, &self.doc_refs)?;
         let state = GenerationState {
-            generation: verified.summary,
-            excluded_paths: verified.manifest.excluded_paths,
+            generation: summary.clone(),
+            excluded_paths: manifest.excluded_paths.clone(),
             documents,
             facts: BTreeMap::new(),
             shard_state: None,
         };
         Ok(Box::new(NativeSnapshot {
-            _lease: verified.lease,
+            _lease: lease,
             state,
         }))
     }
@@ -638,15 +681,26 @@ impl IndexStore for NativeStore {
     }
 }
 
-fn allocate_generation_id(created_at: &Timestamp) -> GenerationId {
+fn allocate_generation_id(
+    store_root: &Path,
+    created_at: &Timestamp,
+) -> Result<GenerationId, CoreError> {
     let epoch = created_at.unix_secs().max(0);
     let pid = std::process::id();
-    let seq = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let raw = format!("g-{epoch}-{pid}-{seq}");
-    match GenerationId::parse(raw) {
-        Ok(id) => id,
-        Err(_) => unreachable!("formatted generation id satisfies GenerationId grammar"),
+    let gens_dir = store_root.join("generations");
+    for _ in 0..10_000u32 {
+        let seq = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let raw = format!("g-{epoch}-{pid}-{seq}");
+        let Ok(id) = GenerationId::parse(raw) else {
+            unreachable!("formatted generation id satisfies GenerationId grammar");
+        };
+        if !gens_dir.join(id.as_str()).exists() {
+            return Ok(id);
+        }
     }
+    Err(CoreError::IoError {
+        message: "exhausted unique generation ID allocation attempts".to_owned(),
+    })
 }
 
 fn read_current_pointer(path: &Path) -> Result<CurrentPointer, CoreError> {
@@ -750,6 +804,7 @@ fn write_document_packs(
 
         let source_payload = SourcePackPayload {
             regions: doc.regions.clone(),
+            region_terms: doc.region_terms.clone(),
             source_text: if retain_source_text {
                 doc.source_text.clone()
             } else {
@@ -812,8 +867,8 @@ fn stage_generation_dir(
 ) -> Result<CurrentPointer, CoreError> {
     let gen_id = &state.generation.generation_id;
     let gen_dir = store_root.join("generations").join(gen_id.as_str());
-    fs::create_dir_all(&gen_dir).map_err(|e| CoreError::IoError {
-        message: format!("failed creating generation dir '{gen_id}': {e}"),
+    fs::create_dir(&gen_dir).map_err(|e| CoreError::IoError {
+        message: format!("failed creating unique generation dir '{gen_id}': {e}"),
     })?;
 
     // Create and fsync the per-generation lease file so ReadOnly readers can flock it without writing.
@@ -924,6 +979,7 @@ fn load_indexed_documents(
                 occurrences: shard.occurrences,
                 edges: shard.edges,
                 regions: source.regions,
+                region_terms: source.region_terms,
                 dependencies,
                 source_text: source.source_text,
                 modified_at: shard.modified_at,

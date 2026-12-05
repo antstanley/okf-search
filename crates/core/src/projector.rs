@@ -11,11 +11,12 @@ use okf_search_types::{
     BundleKey, BundleRegistration, Concept, ContentHash, Coverage, Diagnostic, DocumentInput,
     DocumentKey, DocumentKind, DocumentRecord, EntityId, FieldRole, FootnoteDefinition,
     GenerationId, IndexGeneration, MutationOp, OccurrenceKind, ReferenceOccurrence, RelationEdge,
-    RelationKind, RelativePath, ResourceKind, Section, SourceDeclaration, SourceRegion, SourceSpan,
-    StoreCounts, SyncReport, TargetResolution, TargetState, Timestamp, Truncation, TruncationKind,
-    VersionVector, limits,
+    RelationKind, RelativePath, ResourceKind, Section, ShardRole, SourceDeclaration, SourceRegion,
+    SourceSpan, StoreCounts, SyncReport, TargetResolution, TargetState, Timestamp, Truncation,
+    TruncationKind, VersionVector, limits,
 };
 
+use crate::body_index::analyze_regions;
 use crate::dependencies::{DependencyRecord, ReverseDependencyIndex};
 use crate::error::CoreError;
 use crate::id_gen::{
@@ -97,7 +98,7 @@ impl<'a> Projector<'a> {
         for reg in bundles {
             let enumerated = source.enumerate_bundle(&reg.bundle_key, &reg.policy, &mut budget)?;
             merge_coverage(&mut coverage, &enumerated.coverage);
-            if !enumerated.truncations.is_empty() {
+            if enumerated.walk_truncated || !enumerated.truncations.is_empty() {
                 walk_truncated = true;
                 truncations.extend(enumerated.truncations);
             }
@@ -158,9 +159,13 @@ impl<'a> Projector<'a> {
         let mut budget = WorkBudget::new(work_limits);
         let mut enum_res = enumerate_all_bundles(source, bundles, &mut budget)?;
 
-        // Never treat unread subtrees as deleted files when enumeration was incomplete.
+        // Never treat unread subtrees as deleted files when the walk itself was truncated or unreadable.
+        // Skipped symlinks/oversized files are intentional policy skips and must NOT disable deletion detection.
         let mut removed_keys = BTreeSet::new();
-        if enum_res.coverage.complete {
+        if !enum_res.walk_truncated
+            && enum_res.coverage.unreadable_entries == 0
+            && !budget.is_truncated()
+        {
             for prev_key in prev_state.documents.keys() {
                 if !enum_res.files.contains_key(prev_key) {
                     removed_keys.insert(prev_key.clone());
@@ -202,6 +207,17 @@ impl<'a> Projector<'a> {
         ops: &[MutationOp],
     ) -> Result<SyncReport, CoreError> {
         let prev_state = load_previous_state(store)?;
+        if prev_state.as_ref().is_some_and(|s| {
+            s.shard_state
+                .as_ref()
+                .is_some_and(|sh| sh.unloaded_roles.contains(&ShardRole::Meta))
+        }) {
+            return Err(CoreError::SourceUnavailable {
+                message:
+                    "cannot mutate a partially hydrated sharded index with unloaded meta shards"
+                        .to_owned(),
+            });
+        }
         let mut bundles: BTreeMap<BundleKey, BundleRegistration> = BTreeMap::new();
         if let Some(ref prev) = prev_state {
             for b in &prev.generation.bundles {
@@ -268,12 +284,12 @@ impl<'a> Projector<'a> {
         mut coverage: Coverage,
         mut truncations: Vec<Truncation>,
     ) -> Result<SyncReport, CoreError> {
-        let (parsed_map, quarantined) = self.parse_pending_map(inputs, &mut coverage);
+        let (parsed_map, quarantined, _quarantined_keys) =
+            self.parse_pending_map(inputs, &mut coverage);
 
         coverage.refresh_complete(!truncations.is_empty());
         let bundle_targets = build_target_indexes(&parsed_map, &BTreeMap::new(), &excluded_paths);
         let mut updated_bundles = bundles.to_vec();
-        update_bundle_okf_versions(&mut updated_bundles, &parsed_map, &BTreeMap::new());
 
         let mut documents = BTreeMap::new();
         let mut facts = BTreeMap::new();
@@ -296,6 +312,7 @@ impl<'a> Projector<'a> {
             changed_keys.insert(key.clone());
             documents.insert(key, indexed);
         }
+        update_bundle_okf_versions(&mut updated_bundles, &documents);
         if region_truncated {
             truncations.push(Truncation::new(
                 TruncationKind::SourceRegions,
@@ -348,33 +365,27 @@ impl<'a> Projector<'a> {
         mut coverage: Coverage,
         mut truncations: Vec<Truncation>,
     ) -> Result<SyncReport, CoreError> {
-        let (newly_parsed, quarantined) = self.parse_pending_map(changed_pending, &mut coverage);
-        let affected_dependents =
-            compute_affected_dependents(store, prev_state, &newly_parsed, &removed_keys)?;
-        let rebound_keys: BTreeSet<DocumentKey> = affected_dependents
-            .into_iter()
-            .filter(|k| {
-                prev_state.documents.contains_key(k)
-                    && !newly_parsed.contains_key(k)
-                    && !removed_keys.contains_key_or_contains(k)
-            })
-            .collect();
-
-        // Load cached DocumentFacts ONLY for rebound_keys (0 unrelated decodes on body-only edit!).
+        let (newly_parsed, quarantined, quarantined_keys) =
+            self.parse_pending_map(changed_pending, &mut coverage);
+        let removed_keys = normalize_removed_keys(prev_state, removed_keys, quarantined_keys);
+        let rebound_keys = select_rebound_keys(
+            store,
+            prev_state,
+            &newly_parsed,
+            &removed_keys,
+            &excluded_paths,
+        )?;
         let rebound_facts = if rebound_keys.is_empty() {
             BTreeMap::new()
         } else {
             store.extraction_facts(&rebound_keys)?
         };
-
         let retained_docs =
             collect_retained_docs(prev_state, &newly_parsed, &removed_keys, &rebound_keys);
         let clean_targets =
             build_clean_target_indexes(&newly_parsed, prev_state, &removed_keys, &excluded_paths);
 
         let mut updated_bundles = bundles.to_vec();
-        update_bundle_okf_versions(&mut updated_bundles, &newly_parsed, &retained_docs);
-
         let (mut new_documents, mut new_facts, retention) =
             seed_retained_maps(&retained_docs, prev_state);
         let mut changed_keys = BTreeSet::new();
@@ -389,8 +400,7 @@ impl<'a> Projector<'a> {
             &mut new_facts,
             &mut changed_keys,
             &mut region_truncated,
-        );
-
+        )?;
         let parsed_count = self.materialize_parsed_docs(
             newly_parsed,
             &clean_targets,
@@ -399,6 +409,7 @@ impl<'a> Projector<'a> {
             &mut changed_keys,
             &mut region_truncated,
         );
+        update_bundle_okf_versions(&mut updated_bundles, &new_documents);
 
         if region_truncated {
             truncations.push(Truncation::new(
@@ -461,9 +472,14 @@ impl<'a> Projector<'a> {
         &self,
         pending_map: BTreeMap<DocumentKey, PendingFile>,
         coverage: &mut Coverage,
-    ) -> (BTreeMap<DocumentKey, ParsedEntry>, u64) {
+    ) -> (
+        BTreeMap<DocumentKey, ParsedEntry>,
+        u64,
+        BTreeSet<DocumentKey>,
+    ) {
         let mut parsed_map = BTreeMap::new();
         let mut quarantined: u64 = 0;
+        let mut quarantined_keys = BTreeSet::new();
         for (key, pending) in pending_map {
             match pending {
                 PendingFile::Markdown {
@@ -484,6 +500,7 @@ impl<'a> Projector<'a> {
                     } else {
                         quarantined = quarantined.saturating_add(1);
                         coverage.quarantined_files = coverage.quarantined_files.saturating_add(1);
+                        quarantined_keys.insert(key);
                     }
                 }
                 PendingFile::Artifact {
@@ -500,7 +517,7 @@ impl<'a> Projector<'a> {
                 }
             }
         }
-        (parsed_map, quarantined)
+        (parsed_map, quarantined, quarantined_keys)
     }
 
     #[allow(clippy::too_many_arguments)] // Re-materializes rebound dependent docs from cached DocumentFacts.
@@ -514,46 +531,72 @@ impl<'a> Projector<'a> {
         new_facts: &mut BTreeMap<DocumentKey, Arc<DocumentFacts>>,
         changed_keys: &mut BTreeSet<DocumentKey>,
         region_truncated: &mut bool,
-    ) -> u64 {
+    ) -> Result<u64, CoreError> {
         let mut rebound_count: u64 = 0;
         for key in rebound_keys {
             let bundle_index = clean_targets
                 .get(&key.bundle_key)
                 .cloned()
                 .unwrap_or_default();
-            if let Some(fact) = rebound_facts.get(key) {
+            let entry = if let Some(fact) = rebound_facts.get(key) {
                 let stored_text = prev_state
                     .documents
                     .get(key)
                     .and_then(|d| d.source_text.clone())
                     .unwrap_or_default();
-                let entry = ParsedEntry::Markdown {
+                ParsedEntry::Markdown {
                     text: stored_text,
                     hash: fact.source_hash.clone(),
                     modified_at: fact.modified_at.clone(),
                     parsed: Box::new(fact.parsed.clone()),
-                };
-                let (mut indexed, doc_facts, hit_cap) =
-                    self.materialize_document(key, entry, &bundle_index);
-                if hit_cap {
-                    *region_truncated = true;
                 }
-                if let Some(prev_doc) = prev_state.documents.get(key)
-                    && indexed.source_text.as_deref().unwrap_or("").is_empty()
-                    && prev_doc.source_text.is_none()
-                {
-                    indexed.regions.clone_from(&prev_doc.regions);
-                    indexed.source_text = None;
+            } else if let Some(prev_doc) = prev_state.documents.get(key) {
+                if prev_doc.record.kind == DocumentKind::Artifact {
+                    ParsedEntry::Artifact {
+                        byte_len: prev_doc.record.byte_len,
+                        modified_at: prev_doc.modified_at.clone(),
+                    }
+                } else if let Some(ref text) = prev_doc.source_text {
+                    let parsed = self.parse_one(key, text, &prev_doc.record.source_hash)?;
+                    ParsedEntry::Markdown {
+                        text: text.clone(),
+                        hash: prev_doc.record.source_hash.clone(),
+                        modified_at: prev_doc.modified_at.clone(),
+                        parsed: Box::new(parsed),
+                    }
+                } else {
+                    return Err(CoreError::SourceUnavailable {
+                        message: format!(
+                            "cannot rebind '{}:{}' without cached extraction facts or retained source text",
+                            key.bundle_key, key.relative_path
+                        ),
+                    });
                 }
-                if let Some(f) = doc_facts {
-                    new_facts.insert(key.clone(), Arc::new(f));
-                }
-                new_documents.insert(key.clone(), indexed);
-                changed_keys.insert(key.clone());
-                rebound_count = rebound_count.saturating_add(1);
+            } else {
+                continue;
+            };
+
+            let (mut indexed, doc_facts, hit_cap) =
+                self.materialize_document(key, entry, &bundle_index);
+            if hit_cap {
+                *region_truncated = true;
             }
+            if let Some(prev_doc) = prev_state.documents.get(key)
+                && indexed.source_text.as_deref().unwrap_or("").is_empty()
+                && prev_doc.source_text.is_none()
+            {
+                indexed.regions.clone_from(&prev_doc.regions);
+                indexed.region_terms.clone_from(&prev_doc.region_terms);
+                indexed.source_text = None;
+            }
+            if let Some(f) = doc_facts {
+                new_facts.insert(key.clone(), Arc::new(f));
+            }
+            new_documents.insert(key.clone(), indexed);
+            changed_keys.insert(key.clone());
+            rebound_count = rebound_count.saturating_add(1);
         }
-        rebound_count
+        Ok(rebound_count)
     }
 
     #[allow(clippy::too_many_arguments)] // Materializes newly parsed documents into generation maps.
@@ -658,6 +701,7 @@ impl<'a> Projector<'a> {
                     occurrences: Vec::new(),
                     edges: Vec::new(),
                     regions: Vec::new(),
+                    region_terms: Vec::new(),
                     dependencies: DependencyRecord::for_document(key.clone()),
                     source_text: None,
                     modified_at,
@@ -777,7 +821,7 @@ fn enumerate_all_bundles(
     for reg in bundles {
         let enumerated = source.enumerate_bundle(&reg.bundle_key, &reg.policy, budget)?;
         merge_coverage(&mut coverage, &enumerated.coverage);
-        if !enumerated.truncations.is_empty() {
+        if enumerated.walk_truncated || !enumerated.truncations.is_empty() {
             walk_truncated = true;
             truncations.extend(enumerated.truncations);
         }
@@ -845,6 +889,10 @@ fn collect_changed_pending(
             reg.policy.max_document_bytes,
             budget,
         )?;
+        // Never treat a budget-exceeded file as deleted from the index.
+        if matches!(read, SourceRead::BudgetExceeded) {
+            continue;
+        }
         let mut single = BTreeMap::new();
         ingest_source_read(key.clone(), read, &mut single, coverage);
         if let Some(pending) = single.remove(key) {
@@ -862,6 +910,47 @@ fn collect_changed_pending(
         }
     }
     Ok(changed_pending)
+}
+
+fn normalize_removed_keys(
+    prev_state: &GenerationState,
+    removed_keys: BTreeSet<DocumentKey>,
+    quarantined_keys: BTreeSet<DocumentKey>,
+) -> BTreeSet<DocumentKey> {
+    let mut out: BTreeSet<DocumentKey> = removed_keys
+        .into_iter()
+        .filter(|k| prev_state.documents.contains_key(k))
+        .collect();
+    for qkey in quarantined_keys {
+        if prev_state.documents.contains_key(&qkey) {
+            out.insert(qkey);
+        }
+    }
+    out
+}
+
+fn select_rebound_keys(
+    store: &dyn IndexStore,
+    prev_state: &GenerationState,
+    newly_parsed: &BTreeMap<DocumentKey, ParsedEntry>,
+    removed_keys: &BTreeSet<DocumentKey>,
+    excluded_paths: &BTreeMap<BundleKey, BTreeSet<String>>,
+) -> Result<BTreeSet<DocumentKey>, CoreError> {
+    let affected = compute_affected_dependents(
+        store,
+        prev_state,
+        newly_parsed,
+        removed_keys,
+        excluded_paths,
+    )?;
+    Ok(affected
+        .into_iter()
+        .filter(|k| {
+            prev_state.documents.contains_key(k)
+                && !newly_parsed.contains_key(k)
+                && !removed_keys.contains_key_or_contains(k)
+        })
+        .collect())
 }
 
 fn collect_retained_docs(
@@ -983,7 +1072,7 @@ fn ingest_source_read(
         SourceRead::Oversized { .. } => {
             coverage.skipped_oversized_files = coverage.skipped_oversized_files.saturating_add(1);
         }
-        SourceRead::NotFound => {}
+        SourceRead::NotFound | SourceRead::BudgetExceeded => {}
         SourceRead::Bytes { bytes, stat } => {
             if bytes.contains(&0) {
                 coverage.skipped_binary_files = coverage.skipped_binary_files.saturating_add(1);
@@ -1135,8 +1224,12 @@ fn replace_bundle_docs(
         let hash = content_hash_bytes(doc.content.as_bytes());
         let unchanged = prev_state
             .and_then(|s| s.documents.get(&key))
-            .is_some_and(|prev| prev.record.source_hash == hash);
-        if !unchanged {
+            .is_some_and(|prev| {
+                prev.record.source_hash == hash && prev.record.kind != DocumentKind::Artifact
+            });
+        if unchanged {
+            changed_pending.remove(&key);
+        } else {
             changed_pending.insert(
                 key,
                 PendingFile::Markdown {
@@ -1179,6 +1272,7 @@ fn compute_affected_dependents(
     prev_state: &GenerationState,
     newly_parsed: &BTreeMap<DocumentKey, ParsedEntry>,
     removed_keys: &BTreeSet<DocumentKey>,
+    new_excluded_paths: &BTreeMap<BundleKey, BTreeSet<String>>,
 ) -> Result<BTreeSet<DocumentKey>, CoreError> {
     let fallback_rev;
     let dep_lookup: &dyn crate::ports::DependencyLookup =
@@ -1198,6 +1292,26 @@ fn compute_affected_dependents(
     for rem in removed_keys {
         affected
             .extend(dep_lookup.dependents_on_existence_change(&rem.bundle_key, &rem.relative_path));
+    }
+    // Any path entering or leaving `excluded_paths` changes resolution between Excluded and Missing/Resolved.
+    let all_bundles: BTreeSet<&BundleKey> = prev_state
+        .excluded_paths
+        .keys()
+        .chain(new_excluded_paths.keys())
+        .collect();
+    for bk in all_bundles {
+        let prev_ex = prev_state.excluded_paths.get(bk);
+        let next_ex = new_excluded_paths.get(bk);
+        if prev_ex != next_ex {
+            let empty = BTreeSet::new();
+            let p_set = prev_ex.unwrap_or(&empty);
+            let n_set = next_ex.unwrap_or(&empty);
+            for path_str in p_set.symmetric_difference(n_set) {
+                if let Ok(rp) = RelativePath::parse(path_str) {
+                    affected.extend(dep_lookup.dependents_on_existence_change(bk, &rp));
+                }
+            }
+        }
     }
     for (key, entry) in newly_parsed {
         let prev = prev_state.documents.get(key);
@@ -1338,25 +1452,21 @@ fn target_from_parsed(key: &DocumentKey, entry: &ParsedEntry) -> AdmittedTarget 
 
 fn update_bundle_okf_versions(
     bundles: &mut [BundleRegistration],
-    newly_parsed: &BTreeMap<DocumentKey, ParsedEntry>,
-    retained_docs: &BTreeMap<DocumentKey, IndexedDocument>,
+    documents: &BTreeMap<DocumentKey, IndexedDocument>,
 ) {
     let Ok(root_index) = RelativePath::parse("index.md") else {
         unreachable!("index.md is always a valid RelativePath");
     };
     for reg in bundles {
         let key = DocumentKey::new(reg.bundle_key.clone(), root_index.clone());
-        if let Some(ParsedEntry::Markdown { parsed, .. }) = newly_parsed.get(&key) {
-            reg.okf_version.clone_from(&parsed.okf_version);
-        } else if let Some(doc) = retained_docs.get(&key) {
-            reg.okf_version = doc
-                .record
+        reg.okf_version = documents.get(&key).and_then(|doc| {
+            doc.record
                 .frontmatter
                 .as_ref()
                 .and_then(|fm| fm.raw_fields.get("okf_version"))
                 .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned);
-        }
+                .map(ToOwned::to_owned)
+        });
     }
 }
 
@@ -1372,71 +1482,43 @@ fn materialize_markdown_document(
 ) -> (IndexedDocument, Option<DocumentFacts>, bool) {
     let doc_id = document_id(&key.bundle_key, &key.relative_path, parsed.kind);
     let mut diagnostics = parsed.diagnostics.clone();
-    let concept = build_concept_record(key, &doc_id, &parsed, modified_at.as_ref());
+    let concept = build_concept_record(
+        key,
+        &doc_id,
+        &parsed,
+        modified_at.as_ref(),
+        config.lenient_dates,
+    );
     let root_owner = concept
         .as_ref()
         .map_or_else(|| doc_id.to_entity_id(), Concept::id_as_entity);
 
     let sections = build_sections(key, &doc_id, &root_owner, &parsed.headings);
     let mut deps = DependencyRecord::for_document(key.clone());
-
-    let (sources, unique_source_by_label, source_occs) = build_sources(
-        key,
-        &doc_id,
-        &root_owner,
-        &hash,
-        &parsed,
-        bundle_index,
-        config,
-        &mut deps,
-        &mut diagnostics,
-    );
-    let (mut footnotes, fn_id_by_label) =
-        build_footnotes(key, &doc_id, &parsed, &unique_source_by_label);
-
-    let mut occurrences = source_occs;
-    append_field_ref_occurrences(
-        key,
-        &doc_id,
-        &root_owner,
-        &hash,
-        &parsed,
-        bundle_index,
-        config,
-        &mut deps,
-        &mut diagnostics,
-        &mut occurrences,
-    );
-    append_link_occurrences(
+    let (sources, footnotes, occurrences) = resolve_document_references(
         key,
         &doc_id,
         &root_owner,
         &hash,
         &parsed,
         &sections,
-        &mut footnotes,
-        &fn_id_by_label,
         bundle_index,
         config,
         &mut deps,
         &mut diagnostics,
-        &mut occurrences,
     );
-    append_citation_occurrences(
-        key,
+
+    let edges = build_edges(
         &doc_id,
-        &root_owner,
-        &hash,
-        &parsed,
+        concept.as_ref(),
         &sections,
-        &unique_source_by_label,
+        &occurrences,
         &sources,
-        &mut occurrences,
+        bundle_index,
     );
-
-    let edges = build_edges(&doc_id, concept.as_ref(), &sections, &occurrences, &sources);
     let (regions, hit_region_cap) =
         build_source_regions(&doc_id, &root_owner, &hash, &text, &parsed, &sections);
+    let region_terms = analyze_regions(&regions, &text);
     stamp_and_cap_diagnostics(&mut diagnostics, key, &doc_id);
 
     let record = DocumentRecord {
@@ -1466,11 +1548,83 @@ fn materialize_markdown_document(
         occurrences,
         edges,
         regions,
+        region_terms,
         dependencies: deps,
         source_text: config.retain_source_text.then_some(text),
         modified_at,
     };
     (indexed, Some(facts), hit_region_cap)
+}
+
+#[allow(clippy::too_many_arguments)] // Resolves sources, footnotes, field_refs, links, and citations for one document.
+fn resolve_document_references(
+    key: &DocumentKey,
+    doc_id: &okf_search_types::DocumentId,
+    root_owner: &EntityId,
+    hash: &ContentHash,
+    parsed: &ParsedDocument,
+    sections: &[Section],
+    bundle_index: &BundleTargetIndex,
+    config: ProjectorConfig,
+    deps: &mut DependencyRecord,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (
+    Vec<SourceDeclaration>,
+    Vec<FootnoteDefinition>,
+    Vec<ReferenceOccurrence>,
+) {
+    let (sources, unique_source_by_label, mut occurrences) = build_sources(
+        key,
+        doc_id,
+        root_owner,
+        hash,
+        parsed,
+        bundle_index,
+        config,
+        deps,
+        diagnostics,
+    );
+    let (mut footnotes, fn_id_by_label) =
+        build_footnotes(key, doc_id, parsed, &unique_source_by_label);
+    append_field_ref_occurrences(
+        key,
+        doc_id,
+        root_owner,
+        hash,
+        parsed,
+        bundle_index,
+        config,
+        deps,
+        diagnostics,
+        &mut occurrences,
+    );
+    append_link_occurrences(
+        key,
+        doc_id,
+        root_owner,
+        hash,
+        parsed,
+        sections,
+        &mut footnotes,
+        &fn_id_by_label,
+        bundle_index,
+        config,
+        deps,
+        diagnostics,
+        &mut occurrences,
+    );
+    append_citation_occurrences(
+        key,
+        doc_id,
+        root_owner,
+        hash,
+        parsed,
+        sections,
+        &unique_source_by_label,
+        &sources,
+        &mut occurrences,
+    );
+    (sources, footnotes, occurrences)
 }
 
 fn stamp_and_cap_diagnostics(
@@ -1491,6 +1645,7 @@ fn build_concept_record(
     doc_id: &okf_search_types::DocumentId,
     parsed: &ParsedDocument,
     modified_at: Option<&Timestamp>,
+    lenient_dates: bool,
 ) -> Option<Concept> {
     if parsed.kind != DocumentKind::Concept {
         return None;
@@ -1499,7 +1654,7 @@ fn build_concept_record(
         .unwrap_or_else(|_| unreachable!("byte_len >= 0 and line_count.max(1) >= 1"));
     let mut trust = parsed.trust.clone();
     if let Some(mtime) = modified_at
-        && edited_after_verified(&trust, mtime)
+        && edited_after_verified(&trust, mtime, lenient_dates)
     {
         trust.edited_after_verification = true;
     }
@@ -1533,19 +1688,28 @@ impl ConceptExt for Concept {
     }
 }
 
-fn edited_after_verified(trust: &okf_search_types::TrustSummary, mtime: &Timestamp) -> bool {
+fn edited_after_verified(
+    trust: &okf_search_types::TrustSummary,
+    mtime: &Timestamp,
+    lenient_dates: bool,
+) -> bool {
     let mut newest: Option<Timestamp> = None;
     for entry in &trust.verified_entries {
         if !entry.valid {
             continue;
         }
-        if let Some(ref at_str) = entry.at
-            && let Ok(ts) = Timestamp::parse(at_str)
-        {
-            newest = match newest {
-                Some(prev) if prev >= ts => Some(prev),
-                _ => Some(ts),
-            };
+        if let Some(ref at_str) = entry.at {
+            let parsed_ts = Timestamp::parse(at_str).ok().or_else(|| {
+                lenient_dates
+                    .then(|| Timestamp::parse_lenient(at_str).ok().map(|(ts, _)| ts))
+                    .flatten()
+            });
+            if let Some(ts) = parsed_ts {
+                newest = match newest {
+                    Some(prev) if prev >= ts => Some(prev),
+                    _ => Some(ts),
+                };
+            }
         }
     }
     newest.is_some_and(|latest| mtime > &latest)
@@ -1801,10 +1965,17 @@ fn append_link_occurrences(
     occurrences: &mut Vec<ReferenceOccurrence>,
 ) {
     for link in &parsed.links {
-        let fn_slot = link
-            .in_footnote_label
-            .as_ref()
-            .and_then(|lbl| fn_id_by_label.get(lbl).copied());
+        // Match the enclosing footnote definition by byte span first (handles duplicate labels).
+        let fn_slot = link.in_footnote_label.as_ref().and_then(|lbl| {
+            footnotes
+                .iter()
+                .position(|f| {
+                    f.label == *lbl
+                        && f.span.byte_start <= link.span.byte_start
+                        && link.span.byte_end <= f.span.byte_end
+                })
+                .or_else(|| fn_id_by_label.get(lbl).copied())
+        });
         let owner_id = if let Some(idx) = fn_slot {
             footnotes[idx].id.to_entity_id()
         } else {
@@ -1951,6 +2122,7 @@ fn build_edges(
     sections: &[Section],
     occurrences: &[ReferenceOccurrence],
     sources: &[SourceDeclaration],
+    bundle_index: &BundleTargetIndex,
 ) -> Vec<RelationEdge> {
     let mut edges = Vec::new();
     if let Some(c) = concept {
@@ -2008,6 +2180,13 @@ fn build_edges(
                 .target_id
                 .as_ref()
                 .and_then(|tid| source_display.get(tid.as_str()).cloned())
+                .or_else(|| {
+                    occ.resolution
+                        .target_path
+                        .as_deref()
+                        .and_then(|tp| bundle_index.targets.get(tp))
+                        .map(|t| t.display.clone())
+                })
                 .or_else(|| occ.resolution.target_path.clone())
                 .unwrap_or_else(|| occ.raw_destination.clone())
         } else {

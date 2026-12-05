@@ -13,7 +13,7 @@ use okf_search_parser::OkfParser;
 use okf_search_store::{FsSourceProvider, NativeStore, NativeStoreOptions, SystemClock};
 use okf_search_types::{
     BundleKey, BundleRegistration, DocumentInput, MutationOp, MutationReport, RelativePath,
-    ShardedSnapshotBundle, ShardedSnapshotOptions, SnapshotOptions, SyncReport,
+    ShardRole, ShardedSnapshotBundle, ShardedSnapshotOptions, SnapshotOptions, SyncReport, limits,
 };
 use tracing::info;
 
@@ -152,6 +152,23 @@ impl KnowledgeIndex {
             mem.load_shard(frame)?;
         }
         let mut state = mem.into_generation_state()?;
+        if let Some(ref ss) = state.shard_state
+            && (ss.unloaded_roles.contains(&ShardRole::Meta)
+                || ss.unloaded_roles.contains(&ShardRole::Regions))
+        {
+            return Err(CoreError::corrupt_snapshot(
+                "incomplete sharded snapshot: all meta and regions shards are required for import",
+            )
+            .into());
+        }
+        let doc_count = u64::try_from(state.documents.len()).unwrap_or(u64::MAX);
+        if doc_count != state.generation.counts.documents {
+            return Err(CoreError::corrupt_snapshot(format!(
+                "incomplete sharded snapshot: loaded {doc_count} documents but manifest declares {}",
+                state.generation.counts.documents
+            ))
+            .into());
+        }
         // Clear progressive shard_state once materialized into a full native generation.
         state.shard_state = None;
         options.store_dir = Some(store_dir.as_ref().to_path_buf());
@@ -255,7 +272,12 @@ impl KnowledgeIndex {
         let mut projector =
             Projector::new(&self.parser, &self.clock, self.options.projector_config());
         projector
-            .reindex(&mut self.store, &self.source, &regs, WorkLimits::default())
+            .reindex(
+                &mut self.store,
+                &self.source,
+                &regs,
+                maintenance_work_limits(),
+            )
             .map_err(Into::into)
     }
 
@@ -275,7 +297,12 @@ impl KnowledgeIndex {
         let mut projector =
             Projector::new(&self.parser, &self.clock, self.options.projector_config());
         projector
-            .sync(&mut self.store, &self.source, &regs, WorkLimits::default())
+            .sync(
+                &mut self.store,
+                &self.source,
+                &regs,
+                maintenance_work_limits(),
+            )
             .map_err(Into::into)
     }
 
@@ -389,9 +416,37 @@ impl KnowledgeIndex {
         let regs = self.registrations();
         let mut projector =
             Projector::new(&self.parser, &self.clock, self.options.projector_config());
-        projector
-            .apply_mutations(&mut self.store, &regs, &ops)
-            .map_err(Into::into)
+        let report = projector.apply_mutations(&mut self.store, &regs, &ops)?;
+        // Synchronize in-memory bundle/source registries when a batch registers or unregisters bundles.
+        let mut bundles_changed = false;
+        for op in &ops {
+            match op {
+                MutationOp::RegisterBundle { bundle } => {
+                    if !self
+                        .bundles
+                        .iter()
+                        .any(|b| b.bundle_key == bundle.bundle_key)
+                    {
+                        self.bundles.push(BundleConfig {
+                            bundle_key: bundle.bundle_key.clone(),
+                            root: None,
+                            root_display: bundle.root_display.clone(),
+                            policy: bundle.policy.clone(),
+                        });
+                        bundles_changed = true;
+                    }
+                }
+                MutationOp::UnregisterBundle { bundle_key } => {
+                    self.bundles.retain(|b| b.bundle_key != *bundle_key);
+                    bundles_changed = true;
+                }
+                _ => {}
+            }
+        }
+        if bundles_changed {
+            self.source = build_source_provider(&self.bundles, self.store.store_dir())?;
+        }
+        Ok(report)
     }
 
     /// Exports the current committed generation as a compressed single-file `OSNP` snapshot.
@@ -460,4 +515,14 @@ fn build_source_provider(bundles: &[BundleConfig], store_dir: &Path) -> Result<F
         }
     }
     FsSourceProvider::new(roots, Some(store_dir.to_path_buf())).map_err(Into::into)
+}
+
+/// Work ceilings used by full-corpus `reindex()` / `sync()` maintenance passes so large
+/// corpora (e.g., `inkling-research-graph` at 23,818 files) are not truncated at query defaults.
+fn maintenance_work_limits() -> WorkLimits {
+    WorkLimits {
+        source_files_max: limits::SOURCE_FILES_READ_HARD_MAX,
+        source_bytes_max: limits::SOURCE_BYTES_READ_HARD_MAX,
+        ..WorkLimits::default()
+    }
 }

@@ -82,6 +82,9 @@ describe('okf-search-wasm core API', () => {
     expect(search.items.length).toBeGreaterThan(0);
     expect(search.items[0]?.entity_id).toBe(gmId);
     expect(search.plan).toBeDefined();
+    // Bare frontmatter citation `[^margin-std]` without body definition must join into sources_table.
+    expect(search.items[0]?.excerpts[0]?.source_refs.length).toBeGreaterThan(0);
+    expect(Object.keys(search.context.sources_table).length).toBeGreaterThan(0);
 
     const rel = index.relations({ seed_id: gmId, direction: 'out', depth: 1 });
     expect(rel.edges.length).toBeGreaterThan(0);
@@ -181,6 +184,15 @@ describe('okf-search-wasm core API', () => {
     const stateBefore = hydrated.shardState();
     expect(stateBefore?.unloaded_roles).toContain('source');
 
+    // Stage-2 body search MUST find body-only terms BEFORE any `source` shard is loaded.
+    const stage2Body = hydrated.search({
+      query: 'evidence',
+      intent: 'terms',
+      options: { ranking: 'body' },
+    });
+    expect(stage2Body.items.length).toBe(1);
+    expect(stage2Body.items[0]?.title).toBe('Alpha Metric');
+
     // Lazy source shard fetch on demand enables verified `read`.
     const sourceShard = sharded.shards.find(
       (s) => s.descriptor.role === 'source' && s.descriptor.bucket === bucket,
@@ -193,5 +205,40 @@ describe('okf-search-wasm core API', () => {
       target: { bundle_key: 'kb', relative_path: 'a.md' },
     });
     expect(readRes.excerpts[0]?.text).toContain('Alpha body evidence.');
+  });
+
+  it('preserves pinned CreateIndexOptions.as_of and reports typed errors for corrupt/incompatible manifests', async () => {
+    await initOkfSearch();
+    const pinnedAsOf = '2026-06-01T00:00:00Z';
+    using idx = OkfIndex.create({ as_of: pinnedAsOf });
+    idx.registerBundle({ bundle_key: 'kb' });
+    idx.upsertDocument(
+      'kb',
+      'doc.md',
+      '---\ntype: Metric\ntitle: Dated Metric\nstale_after: 2026-07-01T00:00:00Z\n---\nBody.\n',
+    );
+    // Query without explicit `as_of` must use pinned `2026-06-01T00:00:00Z` (not wall clock).
+    const status = idx.status();
+    expect(status.context.as_of).toBe(pinnedAsOf);
+
+    const corruptFetch: typeof globalThis.fetch = async () =>
+      new Response(new TextEncoder().encode('not-json'), { status: 200 });
+    await expect(
+      loadShardedIndex('https://example.test/corrupt/manifest.osnm', { fetch: corruptFetch }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OkfSearchError && err.code === 'corrupt_snapshot',
+    );
+
+    const sharded = idx.toShardedSnapshot();
+    const badManifestText = new TextDecoder()
+      .decode(sharded.manifest_bytes)
+      .replace('"format_version":1', '"format_version":99');
+    const incompatFetch: typeof globalThis.fetch = async () =>
+      new Response(new TextEncoder().encode(badManifestText), { status: 200 });
+    await expect(
+      loadShardedIndex('https://example.test/incompat/manifest.osnm', { fetch: incompatFetch }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OkfSearchError && err.code === 'incompatible_index',
+    );
   });
 });

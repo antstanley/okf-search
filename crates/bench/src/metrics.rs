@@ -437,8 +437,14 @@ fn score_ranking(
 
     for (idx, path) in returned_paths.iter().take(10).enumerate() {
         let id = returned_ids.get(idx).map_or("", String::as_str);
-        let is_rel = expected_paths.contains(path) || expected_ids.contains(id);
-        if is_rel && matched_unique.insert(path.clone()) {
+        let matched_by_id = expected_ids.contains(id);
+        let matched_by_path = expected_paths.contains(path);
+        let dedup_key = if matched_by_id {
+            id.to_owned()
+        } else {
+            path.clone()
+        };
+        if (matched_by_id || matched_by_path) && matched_unique.insert(dedup_key) {
             let rank = idx.saturating_add(1);
             if first_hit_rank.is_none() {
                 first_hit_rank = Some(rank);

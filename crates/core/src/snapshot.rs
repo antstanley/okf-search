@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dependencies::DependencyRecord;
 use crate::error::CoreError;
-use crate::ports::{DocumentFacts, GenerationState, IndexedDocument};
+use crate::ports::{DocumentFacts, GenerationState, IndexedDocument, RegionTerms};
 
 const MAGIC: &[u8; 8] = b"OKFSNP01";
 const HEADER_LEN: usize = 16;
@@ -68,6 +68,8 @@ struct OccurrenceEntryPayload {
 struct RegionEntryPayload {
     key: DocumentKey,
     regions: Vec<SourceRegion>,
+    #[serde(default)]
+    region_terms: Vec<RegionTerms>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,11 +203,17 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<GenerationState, CoreError> {
         ));
     }
 
-    let entries = parse_directory(bytes, trailer_offset)?;
+    let (entries, dir_end) = parse_directory(bytes, trailer_offset)?;
     let mut section_payloads: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut total_raw: u64 = 0;
 
     for entry in entries {
+        if section_payloads.contains_key(&entry.id) {
+            return Err(CoreError::corrupt_snapshot(format!(
+                "duplicate OSNP section id 0x{:02x}",
+                entry.id
+            )));
+        }
         total_raw = total_raw.saturating_add(entry.raw_len);
         if total_raw > limits::SNAPSHOT_BYTES_MAX {
             return Err(CoreError::corrupt_snapshot(
@@ -219,9 +227,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<GenerationState, CoreError> {
         let end = start
             .checked_add(comp_len)
             .ok_or_else(|| CoreError::corrupt_snapshot("section bounds overflow"))?;
-        if end > trailer_offset {
+        if start < dir_end || end > trailer_offset {
             return Err(CoreError::corrupt_snapshot(
-                "section extends past snapshot trailer",
+                "section overlaps header/directory or extends past snapshot trailer",
             ));
         }
         let comp_slice = &bytes[start..end];
@@ -323,6 +331,7 @@ fn build_raw_sections(
         regions.push(RegionEntryPayload {
             key: key.clone(),
             regions: doc.regions.clone(),
+            region_terms: doc.region_terms.clone(),
         });
         if include_source_text && let Some(ref text) = doc.source_text {
             texts.push(SourceTextEntryPayload {
@@ -346,7 +355,10 @@ fn build_raw_sections(
     Ok(sections)
 }
 
-fn parse_directory(bytes: &[u8], trailer_offset: usize) -> Result<Vec<DirectoryEntry>, CoreError> {
+fn parse_directory(
+    bytes: &[u8],
+    trailer_offset: usize,
+) -> Result<(Vec<DirectoryEntry>, usize), CoreError> {
     let count = usize::try_from(u32::from_le_bytes(read_arr4(&bytes[16..20])))
         .map_err(|_| CoreError::corrupt_snapshot("section count overflows usize"))?;
     if count == 0 || count > 16 {
@@ -385,7 +397,7 @@ fn parse_directory(bytes: &[u8], trailer_offset: usize) -> Result<Vec<DirectoryE
         cursor = cursor.saturating_add(DIR_ENTRY_LEN);
     }
     assert_eq!(entries.len(), count);
-    Ok(entries)
+    Ok((entries, dir_end))
 }
 
 fn reconstruct_state(sections: &BTreeMap<u16, Vec<u8>>) -> Result<GenerationState, CoreError> {
@@ -431,8 +443,10 @@ fn reconstruct_state(sections: &BTreeMap<u16, Vec<u8>>) -> Result<GenerationStat
         graph.into_iter().map(|g| (g.key.clone(), g)).collect();
     let mut occ_map: BTreeMap<DocumentKey, Vec<ReferenceOccurrence>> =
         occs.into_iter().map(|o| (o.key, o.occurrences)).collect();
-    let mut reg_map: BTreeMap<DocumentKey, Vec<SourceRegion>> =
-        regions.into_iter().map(|r| (r.key, r.regions)).collect();
+    let mut reg_map: BTreeMap<DocumentKey, (Vec<SourceRegion>, Vec<RegionTerms>)> = regions
+        .into_iter()
+        .map(|r| (r.key, (r.regions, r.region_terms)))
+        .collect();
 
     let mut documents = BTreeMap::new();
     let mut facts = BTreeMap::new();
@@ -450,6 +464,7 @@ fn reconstruct_state(sections: &BTreeMap<u16, Vec<u8>>) -> Result<GenerationStat
             facts.insert(doc.key.clone(), Arc::new(f));
         }
         let source_text = texts.get(&doc.key).cloned();
+        let (doc_regions, doc_region_terms) = reg_map.remove(&doc.key).unwrap_or_default();
         let indexed = IndexedDocument {
             record: doc.record,
             concept: doc.concept,
@@ -458,7 +473,8 @@ fn reconstruct_state(sections: &BTreeMap<u16, Vec<u8>>) -> Result<GenerationStat
             footnotes: doc.footnotes,
             occurrences: occ_map.remove(&doc.key).unwrap_or_default(),
             edges,
-            regions: reg_map.remove(&doc.key).unwrap_or_default(),
+            regions: doc_regions,
+            region_terms: doc_region_terms,
             dependencies,
             source_text,
             modified_at: doc.modified_at,
@@ -466,10 +482,13 @@ fn reconstruct_state(sections: &BTreeMap<u16, Vec<u8>>) -> Result<GenerationStat
         documents.insert(doc.key, indexed);
     }
 
-    assert_eq!(
-        u64::try_from(documents.len()).unwrap_or(u64::MAX),
-        meta.generation.counts.documents
-    );
+    let doc_count = u64::try_from(documents.len()).unwrap_or(u64::MAX);
+    if doc_count != meta.generation.counts.documents {
+        return Err(CoreError::corrupt_snapshot(format!(
+            "OSNP document count {doc_count} does not match manifest counts.documents {}",
+            meta.generation.counts.documents
+        )));
+    }
     Ok(GenerationState {
         generation: meta.generation,
         excluded_paths: meta.excluded_paths,

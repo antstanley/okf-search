@@ -165,3 +165,58 @@ fn config_toml_roundtrip_and_reader_refresh() {
     mem.register_bundle(BundleRegistration::with_defaults(bk))
         .expect("reg");
 }
+
+#[test]
+fn incomplete_sharded_import_returns_corrupt_snapshot_and_apply_batch_syncs_bundles() {
+    let mut mem = MemoryIndex::new();
+    let bk = BundleKey::parse("kb").expect("bk");
+    mem.register_bundle(BundleRegistration::with_defaults(bk.clone()))
+        .expect("reg");
+    mem.upsert_document(
+        &bk,
+        &RelativePath::parse("a.md").expect("rp"),
+        "---\ntype: Metric\ntitle: A\n---\nBody.\n",
+    )
+    .expect("upsert");
+    let bundle = mem
+        .export_sharded_snapshot(ShardedSnapshotOptions::default())
+        .expect("export");
+
+    // Passing zero shard frames must return CorruptSnapshot instead of panicking.
+    let dir = tempdir().expect("dir");
+    let err = KnowledgeIndex::from_sharded_snapshot(
+        dir.path().join("incomplete"),
+        &bundle.manifest_bytes,
+        &[],
+        OpenOptions::default(),
+    )
+    .err()
+    .expect("incomplete sharded import must fail");
+    assert_eq!(err.code(), okf_search::ErrorCode::CorruptSnapshot);
+
+    // `apply_batch` registering a new virtual bundle must sync `KnowledgeIndex::bundles`.
+    let mut idx = KnowledgeIndex::open(OpenOptions {
+        store_dir: Some(dir.path().join("batch-store")),
+        ..OpenOptions::default()
+    })
+    .expect("open");
+    let bk2 = BundleKey::parse("virt").expect("bk2");
+    idx.apply_batch(vec![
+        okf_search::MutationOp::RegisterBundle {
+            bundle: BundleRegistration::with_defaults(bk2.clone()),
+        },
+        okf_search::MutationOp::UpsertDocument {
+            bundle_key: bk2.clone(),
+            relative_path: RelativePath::parse("v.md").expect("rp"),
+            content: "---\ntype: Metric\ntitle: Virtual\n---\nHello.\n".to_owned(),
+        },
+    ])
+    .expect("apply_batch");
+    // Subsequent upsert on `bk2` succeeds without complaining about missing bundle registration.
+    idx.upsert_document(
+        &bk2,
+        &RelativePath::parse("v2.md").expect("rp"),
+        "---\ntype: Metric\ntitle: Virtual 2\n---\nHello 2.\n",
+    )
+    .expect("second upsert");
+}

@@ -22,6 +22,7 @@ import {
   DocumentInputSchema,
   type ErrorCode,
   ErrorEnvelopeSchema,
+  isSafeShardFileName,
   type LookupRequest,
   LookupRequestSchema,
   type LookupResult,
@@ -249,7 +250,7 @@ function translateWasmError(err: unknown): OkfSearchError {
         return new OkfSearchError(
           checked.output.code,
           checked.output.message,
-          checked.output.details,
+          checked.output.details ?? undefined,
         );
       }
     } catch {
@@ -290,9 +291,11 @@ const RawShardedObjectSchema = v.object({
  */
 export class OkfIndex implements Disposable {
   private inner: WasmOkfIndex | null;
+  private readonly defaultAsOf: string | undefined;
 
-  private constructor(inner: WasmOkfIndex) {
+  private constructor(inner: WasmOkfIndex, defaultAsOf?: string) {
     this.inner = inner;
+    this.defaultAsOf = defaultAsOf;
   }
 
   /** Creates a new empty `OkfIndex`. */
@@ -300,7 +303,7 @@ export class OkfIndex implements Disposable {
     ensureWasmReady();
     const validated = options ? validateInput(CreateIndexOptionsSchema, options, 'options') : {};
     const inner = callWasm(() => WasmOkfIndex.create(JSON.stringify(validated)));
-    return new OkfIndex(inner);
+    return new OkfIndex(inner, validated.as_of);
   }
 
   /** Reconstructs an `OkfIndex` from verified compressed single-file `OSNP` bytes. */
@@ -317,7 +320,7 @@ export class OkfIndex implements Disposable {
     }
     const validated = options ? validateInput(CreateIndexOptionsSchema, options, 'options') : {};
     const inner = callWasm(() => WasmOkfIndex.fromSnapshot(bytes, JSON.stringify(validated)));
-    return new OkfIndex(inner);
+    return new OkfIndex(inner, validated.as_of);
   }
 
   /** Initializes a progressively hydrating sharded index from `manifest.osnm` bytes. */
@@ -379,9 +382,9 @@ export class OkfIndex implements Disposable {
   upsertDocument(bundle_key: string, relative_path: string, content: string): MutationReport {
     const bk = validateInput(BundleKeySchema, bundle_key, 'bundle_key');
     const rp = validateInput(RelativePathSchema, relative_path, 'relative_path');
-    invariant(typeof content === 'string', 'content must be a UTF-8 string');
+    const text = validateInput(v.string(), content, 'content');
     const nowIso = new Date().toISOString();
-    const raw = callWasm(() => this.live().upsertDocument(bk, rp, content, nowIso));
+    const raw = callWasm(() => this.live().upsertDocument(bk, rp, text, nowIso));
     return decodeOutput(SyncReportSchema, raw, 'MutationReport');
   }
 
@@ -465,10 +468,14 @@ export class OkfIndex implements Disposable {
     };
   }
 
+  private resolveAsOf(explicit: string | undefined): string {
+    return explicit ?? this.defaultAsOf ?? new Date().toISOString();
+  }
+
   /** Executes exact or prefix navigation (`lookup`) with zero conceptual fallback. */
   lookup(request: LookupRequest): LookupResult {
     const validated = validateInput(LookupRequestSchema, request, 'LookupRequest');
-    const payload = { ...validated, as_of: validated.as_of ?? new Date().toISOString() };
+    const payload = { ...validated, as_of: this.resolveAsOf(validated.as_of) };
     const raw = callWasm(() => this.live().lookup(JSON.stringify(payload)));
     return decodeOutput(LookupResultSchema, raw, 'LookupResult');
   }
@@ -476,7 +483,7 @@ export class OkfIndex implements Disposable {
   /** Executes ranked, positional (`phrase`/`near`), or literal search. */
   search(request: SearchRequest): SearchResult {
     const validated = validateInput(SearchRequestSchema, request, 'SearchRequest');
-    const payload = { ...validated, as_of: validated.as_of ?? new Date().toISOString() };
+    const payload = { ...validated, as_of: this.resolveAsOf(validated.as_of) };
     const raw = callWasm(() => this.live().search(JSON.stringify(payload)));
     return decodeOutput(SearchResultSchema, raw, 'SearchResult');
   }
@@ -484,7 +491,7 @@ export class OkfIndex implements Disposable {
   /** Executes bounded authored graph traversal (`relations`) from an anchor entity. */
   relations(request: RelationsRequest): RelationsResult {
     const validated = validateInput(RelationsRequestSchema, request, 'RelationsRequest');
-    const payload = { ...validated, as_of: validated.as_of ?? new Date().toISOString() };
+    const payload = { ...validated, as_of: this.resolveAsOf(validated.as_of) };
     const raw = callWasm(() => this.live().relations(JSON.stringify(payload)));
     return decodeOutput(RelationsResultSchema, raw, 'RelationsResult');
   }
@@ -492,7 +499,7 @@ export class OkfIndex implements Disposable {
   /** Executes hash-verified source slicing (`read`). */
   read(request: ReadRequest): ReadResult {
     const validated = validateInput(ReadRequestSchema, request, 'ReadRequest');
-    const payload = { ...validated, as_of: validated.as_of ?? new Date().toISOString() };
+    const payload = { ...validated, as_of: this.resolveAsOf(validated.as_of) };
     const raw = callWasm(() => this.live().read(JSON.stringify(payload)));
     return decodeOutput(ReadResultSchema, raw, 'ReadResult');
   }
@@ -500,7 +507,7 @@ export class OkfIndex implements Disposable {
   /** Returns committed generation metadata, counts, coverage, and shard load state. */
   status(request?: StatusRequest): StatusResult {
     const validated = validateInput(StatusRequestSchema, request ?? {}, 'StatusRequest');
-    const payload = { ...validated, as_of: validated.as_of ?? new Date().toISOString() };
+    const payload = { ...validated, as_of: this.resolveAsOf(validated.as_of) };
     const raw = callWasm(() => this.live().status(JSON.stringify(payload)));
     return decodeOutput(StatusResultSchema, raw, 'StatusResult');
   }
@@ -553,12 +560,26 @@ export async function loadShardedIndex(
   }
   const sourceMode: SourceLoadMode = options?.source_mode ?? 'eager';
   const loadDeps = options?.load_deps ?? false;
-  const baseUrl = manifestUrl instanceof URL ? manifestUrl : new URL(manifestUrl);
+  const baseUrl = resolveManifestUrl(manifestUrl);
 
   const manifestBytes = await fetchBytes(fetchFn, baseUrl, options?.signal);
-  const manifestText = new TextDecoder().decode(manifestBytes);
-  const manifest = decodeOutput(ShardManifestSchema, manifestText, 'ShardManifest');
+  // Let Rust validate size, JSON, VersionVector (`incompatible_index`), and descriptors FIRST.
   const index = OkfIndex.fromShardManifest(manifestBytes);
+  let manifest: ShardManifest;
+  try {
+    const parsedJson: unknown = JSON.parse(new TextDecoder().decode(manifestBytes));
+    const checked = v.safeParse(ShardManifestSchema, parsedJson);
+    if (!checked.success) {
+      throw new OkfSearchError('corrupt_snapshot', 'manifest.osnm failed schema validation');
+    }
+    manifest = checked.output;
+  } catch (err: unknown) {
+    index.dispose();
+    if (err instanceof OkfSearchError) {
+      throw err;
+    }
+    throw new OkfSearchError('corrupt_snapshot', `invalid manifest.osnm JSON: ${String(err)}`);
+  }
 
   try {
     await loadStageShards(
@@ -596,18 +617,22 @@ export async function loadShardedIndex(
     }
 
     switch (sourceMode) {
-      case 'eager':
-        await loadStageShards(
-          index,
-          manifest,
-          'source',
-          baseUrl,
-          fetchFn,
-          rawConcurrency,
-          options?.signal,
-        );
-        options?.on_stage_ready?.('source', index);
+      case 'eager': {
+        const hasSourceShards = manifest.shards.some((d) => d.role === 'source');
+        if (hasSourceShards) {
+          await loadStageShards(
+            index,
+            manifest,
+            'source',
+            baseUrl,
+            fetchFn,
+            rawConcurrency,
+            options?.signal,
+          );
+          options?.on_stage_ready?.('source', index);
+        }
         break;
+      }
       case 'lazy':
       case 'none':
         break;
@@ -618,6 +643,22 @@ export async function loadShardedIndex(
   } catch (err: unknown) {
     index.dispose();
     throw err;
+  }
+}
+
+function resolveManifestUrl(manifestUrl: string | URL): URL {
+  if (manifestUrl instanceof URL) {
+    return manifestUrl;
+  }
+  try {
+    const locationHref =
+      typeof globalThis.location?.href === 'string' ? globalThis.location.href : undefined;
+    return locationHref !== undefined ? new URL(manifestUrl, locationHref) : new URL(manifestUrl);
+  } catch (err: unknown) {
+    throw new OkfSearchError(
+      'invalid_request',
+      `invalid manifestUrl '${manifestUrl}': ${String(err)}`,
+    );
   }
 }
 
@@ -634,6 +675,11 @@ async function loadStageShards(
   if (descriptors.length === 0) {
     return;
   }
+  for (const desc of descriptors) {
+    if (!isSafeShardFileName(desc.file)) {
+      throw new OkfSearchError('corrupt_snapshot', `unsafe shard file '${desc.file}'`);
+    }
+  }
   const frames = await fetchPool(descriptors, concurrency, (desc) =>
     fetchBytes(fetchFn, new URL(desc.file, baseUrl), signal),
   );
@@ -649,20 +695,22 @@ async function fetchBytes(
   signal: AbortSignal | undefined,
 ): Promise<Uint8Array> {
   const init: RequestInit = signal ? { signal } : {};
-  let res: Response;
   try {
-    res = await fetchFn(url, init);
+    const res = await fetchFn(url, init);
+    if (!res.ok) {
+      throw new OkfSearchError('io_error', `HTTP ${res.status} fetching ${url.href}`);
+    }
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
   } catch (err: unknown) {
+    if (err instanceof OkfSearchError) {
+      throw err;
+    }
     if (signal?.aborted) {
       throw new OkfSearchError('cancelled', `fetch aborted for ${url.href}`);
     }
     throw new OkfSearchError('io_error', `fetch failed for ${url.href}: ${String(err)}`);
   }
-  if (!res.ok) {
-    throw new OkfSearchError('io_error', `HTTP ${res.status} fetching ${url.href}`);
-  }
-  const buf = await res.arrayBuffer();
-  return new Uint8Array(buf);
 }
 
 async function fetchPool<T, R>(

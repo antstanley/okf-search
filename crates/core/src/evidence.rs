@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use okf_search_types::{
     ContentHash, DocumentKey, Excerpt, ExcerptRole, LineSpan, OccurrenceKind, SourceDeclaration,
-    SourceIdentity, SourceSpan, SourceVerification, StalenessReport, TruncationKind, limits,
+    SourceIdentity, SourceSpan, SourceVerification, StalenessReport, Timestamp, TruncationKind,
+    limits,
 };
 
 use crate::error::CoreError;
@@ -19,8 +20,12 @@ pub enum CapturedSource {
     Verified {
         /// Exact UTF-8 source text.
         text: String,
-        /// Observed byte length and mtime signature for mid-request drift detection.
+        /// Observed byte length for mid-request drift detection.
         observed_len: u64,
+        /// Observed modification timestamp for mid-request drift detection.
+        observed_mtime: Option<Timestamp>,
+        /// Whether these bytes came from an external live `SourceProvider`.
+        from_external: bool,
     },
     /// Verification failed or source could not be read; excerpts MUST be withheld.
     Withheld {
@@ -74,19 +79,36 @@ impl<'a> EvidenceContext<'a> {
         let id_key = identity_map_key(key);
         if let Some(cached) = self.captures.get(key) {
             return match cached {
-                CapturedSource::Verified { text, observed_len } => {
-                    // Check for mid-request external file drift when an external provider is live.
-                    if doc.source_text.is_none()
-                        && let Some(stat) =
-                            self.source.stat_file(&key.bundle_key, &key.relative_path)?
-                        && stat.byte_len != *observed_len
-                    {
-                        return Err(CoreError::SourceMismatch {
-                            message: format!(
-                                "source '{}' changed size mid-request",
-                                key.relative_path
-                            ),
-                        });
+                CapturedSource::Verified {
+                    text,
+                    observed_len,
+                    observed_mtime,
+                    from_external,
+                } => {
+                    // Fail closed if a live external file disappears or shifts size/mtime mid-request.
+                    if *from_external {
+                        match self.source.stat_file(&key.bundle_key, &key.relative_path)? {
+                            None => {
+                                return Err(CoreError::SourceMismatch {
+                                    message: format!(
+                                        "source '{}' disappeared mid-request",
+                                        key.relative_path
+                                    ),
+                                });
+                            }
+                            Some(stat)
+                                if stat.byte_len != *observed_len
+                                    || stat.modified_at != *observed_mtime =>
+                            {
+                                return Err(CoreError::SourceMismatch {
+                                    message: format!(
+                                        "source '{}' modified mid-request",
+                                        key.relative_path
+                                    ),
+                                });
+                            }
+                            Some(_) => {}
+                        }
                     }
                     Ok(Some(text.clone()))
                 }
@@ -257,21 +279,25 @@ impl<'a> EvidenceContext<'a> {
         doc: &IndexedDocument,
         budget: &mut WorkBudget,
     ) -> Result<CapturedSource, CoreError> {
-        // Attempt external source provider read first if it can serve this path.
-        if let Some(stat) = self.source.stat_file(&key.bundle_key, &key.relative_path)? {
-            if !budget.try_consume_source_file() {
-                return Ok(CapturedSource::Withheld {
-                    status: SourceVerification::BudgetExceeded,
-                    observed_hash: None,
-                });
-            }
-            if !budget.try_consume_source_bytes(stat.byte_len) {
-                return Ok(CapturedSource::Withheld {
-                    status: SourceVerification::BudgetExceeded,
-                    observed_hash: None,
-                });
-            }
-            let max_bytes = limits::DOCUMENT_BYTES_HARD_MAX;
+        let max_bytes = limits::DOCUMENT_BYTES_HARD_MAX;
+        // When an external filesystem root is attached for this bundle, NEVER fall back to stale
+        // retained text if the file was deleted or modified on disk.
+        if self.source.has_bundle(&key.bundle_key) {
+            let read = self.source.read_bytes_bounded(
+                &key.bundle_key,
+                &key.relative_path,
+                max_bytes,
+                budget,
+            )?;
+            return Ok(verify_source_read(read, &doc.record.source_hash));
+        }
+
+        // Support custom/test providers that serve files without overriding `has_bundle`.
+        if self
+            .source
+            .stat_file(&key.bundle_key, &key.relative_path)?
+            .is_some()
+        {
             let read = self.source.read_bytes_bounded(
                 &key.bundle_key,
                 &key.relative_path,
@@ -288,6 +314,8 @@ impl<'a> EvidenceContext<'a> {
                 return Ok(CapturedSource::Verified {
                     text: retained.to_owned(),
                     observed_len: u64::try_from(retained.len()).unwrap_or(u64::MAX),
+                    observed_mtime: None,
+                    from_external: false,
                 });
             }
             return Ok(CapturedSource::Withheld {
@@ -383,7 +411,7 @@ fn verify_source_read(read: SourceRead, expected_hash: &ContentHash) -> Captured
             status: SourceVerification::Unavailable,
             observed_hash: None,
         },
-        SourceRead::Oversized { .. } => CapturedSource::Withheld {
+        SourceRead::Oversized { .. } | SourceRead::BudgetExceeded => CapturedSource::Withheld {
             status: SourceVerification::BudgetExceeded,
             observed_hash: None,
         },
@@ -405,6 +433,8 @@ fn verify_source_read(read: SourceRead, expected_hash: &ContentHash) -> Captured
                 CapturedSource::Verified {
                     text,
                     observed_len: stat.byte_len,
+                    observed_mtime: stat.modified_at,
+                    from_external: true,
                 }
             } else {
                 CapturedSource::Withheld {

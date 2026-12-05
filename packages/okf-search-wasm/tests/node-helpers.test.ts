@@ -33,8 +33,13 @@ describe('okf-search-wasm/node helpers and cross-runtime parity', () => {
       await symlink(outsideSecret, path.join(bundleDir, 'escape.md'));
 
       using idx = OkfIndex.create();
-      const report = await indexDirectory(idx, 'acme', bundleDir);
-      expect(report.counts.concepts).toBeGreaterThanOrEqual(5);
+      const report = await indexDirectory(idx, 'acme', bundleDir, {
+        excludes: ['metrics/gross-margin-legacy.md'],
+      });
+      expect(report.counts.concepts).toBeGreaterThanOrEqual(4);
+
+      const excludedLookup = idx.lookup({ by: 'path', value: 'metrics/gross-margin-legacy.md' });
+      expect(excludedLookup.items.length).toBe(0);
 
       const secretLookup = idx.lookup({ by: 'title', value: 'Outside Secret' });
       expect(secretLookup.items.length).toBe(0);

@@ -78,7 +78,12 @@ pub fn interpret_metadata(
     let resource = non_empty_string_field(fm, "resource");
     let tags = extract_tags(fm);
     let lifecycle = extract_lifecycle(fm, lenient_dates, limits, diagnostics);
-    let trust = extract_trust(fm, lifecycle.generated_at.as_deref(), lenient_dates);
+    // Spec 02: unterminated frontmatter must never reinterpret apparent text as verified metadata.
+    let trust = if fm.closed {
+        extract_trust(fm, lifecycle.generated_at.as_deref(), lenient_dates)
+    } else {
+        TrustSummary::default()
+    };
     let (computation, field_refs) = extract_computation(fm);
     let source_decls = extract_sources(fm, limits, diagnostics);
 

@@ -2,6 +2,7 @@
 //! End-to-end CLI contract tests verifying JSON `CliEnvelope` / `ErrorEnvelope` schema conformance,
 //! all 13 subcommands, exit codes 0..=5, `--snapshot`, single/sharded export/import, and `--fail-if-stale`.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -577,4 +578,91 @@ fn cli_exit_codes_and_error_envelope_contract() {
     let out = run_cli(&["--snapshot", &bad_str, "--json", "status"]);
     let env = assert_valid_error_envelope(&out, 1, &err_val);
     assert_eq!(env["code"], "corrupt_snapshot");
+}
+
+#[test]
+fn cli_supports_extended_search_filter_and_field_role_flags_and_json_budget() {
+    let cli_val = build_validator(
+        "https://okf-search.dev/schemas/okf-search-canonical-types.schema.json#/$defs/CliEnvelope",
+    );
+    let tmp = tempdir().expect("tmp");
+    let bundle_dir = tmp.path().join("acme");
+    copy_dir_recursive(&acme_fixture_dir(), &bundle_dir);
+    // Add a large >70 KiB document so `--json read` exercises CliEnvelope budget reservation.
+    let mut big = String::from("---\ntype: Metric\ntitle: Large Doc\n---\n");
+    for i in 0..2000u32 {
+        let _ = writeln!(
+            big,
+            "Line {i:04}: repeated financial accounting payload text for byte cap check."
+        );
+    }
+    fs::write(bundle_dir.join("metrics/large.md"), big).expect("write large");
+
+    let store_dir = tmp.path().join("store");
+    let bundle_arg = format!("acme={}", bundle_dir.display());
+    let store_str = store_dir.display().to_string();
+
+    let out = run_cli(&[
+        "--bundle",
+        &bundle_arg,
+        "--store",
+        &store_str,
+        "--json",
+        "index",
+    ]);
+    assert_valid_cli_envelope(&out, &cli_val);
+
+    // Search with `--ranking`, `--normalization`, `--no-navigation-credit`, `--verification-valid`
+    let out = run_cli(&[
+        "--bundle",
+        &bundle_arg,
+        "--store",
+        &store_str,
+        "--json",
+        "search",
+        "gross margin",
+        "--ranking",
+        "metadata",
+        "--normalization",
+        "bm25f",
+        "--no-navigation-credit",
+        "--verification-valid",
+        "true",
+    ]);
+    let search_json = assert_valid_cli_envelope(&out, &cli_val);
+    assert_ne!(
+        search_json["result"]["items"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    // Relations with `--field-role source_resource`
+    let gm_id = search_json["result"]["items"][0]["entity_id"]
+        .as_str()
+        .expect("gm id");
+    let out = run_cli(&[
+        "--bundle",
+        &bundle_arg,
+        "--store",
+        &store_str,
+        "--json",
+        "relations",
+        gm_id,
+        "--kind",
+        "field_ref",
+        "--field-role",
+        "source_resource",
+    ]);
+    assert_valid_cli_envelope(&out, &cli_val);
+
+    // Reading >70 KiB doc under `--json` MUST succeed and fit `CliEnvelope` within 65,536 bytes!
+    let out = run_cli(&[
+        "--bundle",
+        &bundle_arg,
+        "--store",
+        &store_str,
+        "--json",
+        "read",
+        "acme:metrics/large.md",
+    ]);
+    assert_valid_cli_envelope(&out, &cli_val);
 }

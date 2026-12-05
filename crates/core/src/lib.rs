@@ -35,8 +35,8 @@ pub use ports::{
     FactRetention, FileManifestEntry, FileStat, FixedClock, GenerationState, IndexManifestHeader,
     IndexSnapshot, IndexStore, IndexedDocument, NullSourceProvider, ParseInput, ParseLimits,
     ParsedCodeBlock, ParsedDocument, ParsedFieldRef, ParsedFootnoteDef, ParsedFootnoteRef,
-    ParsedHeading, ParsedLink, ParsedSourceDecl, ParsedTable, PublishOutcome, SourceProvider,
-    SourceRead, WorkBudget, WorkLimits, WriteBatch,
+    ParsedHeading, ParsedLink, ParsedSourceDecl, ParsedTable, PublishOutcome, RegionTerms,
+    SourceProvider, SourceRead, WorkBudget, WorkLimits, WriteBatch,
 };
 pub use projector::{Projector, ProjectorConfig};
 pub use service::{QueryContext, QueryEngine};

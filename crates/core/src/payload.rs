@@ -71,6 +71,7 @@ pub fn fit_search_result(result: &mut SearchResult, max_bytes: u64) -> Result<()
     // 5. Try dropping optional explain plan if envelope is still over ceiling.
     if result.plan.is_some() {
         result.plan = None;
+        add_bytes_truncation(&mut result.truncations, max_bytes);
         if serialized_json_bytes(result)? <= max_bytes {
             return Ok(());
         }
@@ -150,10 +151,24 @@ pub fn fit_read_result(result: &mut ReadResult, max_bytes: u64) -> Result<(), Co
             let half = result.excerpts[idx].text.len().checked_div(2).unwrap_or(0);
             let new_len = floor_char_boundary(&result.excerpts[idx].text, half);
             result.excerpts[idx].text.truncate(new_len);
+            let truncated_len = u64::try_from(result.excerpts[idx].text.len()).unwrap_or(u64::MAX);
             result.excerpts[idx].span.byte_end = result.excerpts[idx]
                 .span
                 .byte_start
-                .saturating_add(u64::try_from(result.excerpts[idx].text.len()).unwrap_or(u64::MAX));
+                .saturating_add(truncated_len);
+            let extra_lines = u32::try_from(
+                result.excerpts[idx]
+                    .text
+                    .trim_end_matches('\n')
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+            result.excerpts[idx].span.end_line = result.excerpts[idx]
+                .span
+                .start_line
+                .saturating_add(extra_lines);
             add_bytes_truncation(&mut result.truncations, max_bytes);
         }
         if serialized_json_bytes(result)? <= max_bytes {

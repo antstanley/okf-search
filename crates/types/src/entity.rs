@@ -342,7 +342,7 @@ impl LifecycleSummary {
     /// Evaluates content staleness against a pinned `as_of` timestamp.
     #[must_use]
     pub fn evaluate_staleness(&self, as_of: &Timestamp) -> ContentStaleness {
-        assert_ne!(self.status.trim(), "");
+        assert_ne!(as_of.as_str(), "");
         let state = match (&self.stale_after, &self.stale_after_raw) {
             (Some(deadline), _) => {
                 if as_of < deadline {
@@ -857,8 +857,10 @@ impl VersionVector {
     #[must_use]
     pub fn is_store_compatible(&self, persisted: &Self) -> bool {
         assert!(self.store_format >= 1);
-        assert!(persisted.store_format >= 1);
-        self.okf_profile == persisted.okf_profile
+        assert_ne!(self.okf_profile, "");
+        // Untrusted persisted headers may report version 0; reject cleanly instead of panicking.
+        persisted.store_format >= 1
+            && self.okf_profile == persisted.okf_profile
             && self.parser_extraction == persisted.parser_extraction
             && self.metadata_policy == persisted.metadata_policy
             && self.analyzer_chunker == persisted.analyzer_chunker
@@ -870,8 +872,10 @@ impl VersionVector {
     #[must_use]
     pub fn is_snapshot_compatible(&self, persisted: &Self) -> bool {
         assert!(self.snapshot_format >= 1);
-        assert!(persisted.snapshot_format >= 1);
-        self.okf_profile == persisted.okf_profile
+        assert_ne!(self.okf_profile, "");
+        // Untrusted snapshot headers may report version 0; reject cleanly instead of panicking.
+        persisted.snapshot_format >= 1
+            && self.okf_profile == persisted.okf_profile
             && self.parser_extraction == persisted.parser_extraction
             && self.metadata_policy == persisted.metadata_policy
             && self.analyzer_chunker == persisted.analyzer_chunker

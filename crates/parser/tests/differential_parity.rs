@@ -603,6 +603,122 @@ fn bom_and_crlf_preserve_valid_spans() {
     assert_valid_span(doc, parsed.links[0].span, "bom link");
 }
 
+#[test]
+fn body_citations_without_markdown_footnote_defs_are_extracted_and_isolated() {
+    let parser = OkfParser::new();
+    let doc = concat!(
+        "---\n",
+        "type: Metric\n",
+        "title: Direct Frontmatter Citation\n",
+        "sources:\n",
+        "  - id: margin-std\n",
+        "    resource: policies/margin-standard.md\n",
+        "---\n",
+        "# Definition\n\n",
+        "Gross margin subtracts full COGS.[^margin-std] Missing cite.[^missing-src]\n\n",
+        "Escaped \\[^not-a-cite], inline `[^code-cite]`, and [link text[^in-link]](a.md).\n\n",
+        "```\n",
+        "[^fenced-cite]\n",
+        "```\n",
+    );
+    let parsed = parse_doc(parser, "cite.md", doc, false, false);
+    let labels: Vec<&str> = parsed
+        .footnote_refs
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["margin-std", "missing-src"]);
+    for r in &parsed.footnote_refs {
+        assert_valid_span(doc, r.span, "bare citation");
+        let s = usize::try_from(r.span.byte_start).expect("usize");
+        let e = usize::try_from(r.span.byte_end).expect("usize");
+        assert_eq!(&doc[s..e], format!("[^{}]", r.label));
+    }
+    let unresolved: Vec<&str> = parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "unresolved-citation")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(unresolved.len(), 1);
+    assert!(unresolved[0].contains("missing-src"));
+}
+
+#[test]
+fn compact_sequence_and_flow_map_duplicate_keys_emit_once_without_double_counting() {
+    let parser = OkfParser::new();
+    let doc = concat!(
+        "---\n",
+        "type: Metric\n",
+        "items:\n",
+        "  - id: one\n",
+        "    dup: first\n",
+        "    dup: second\n",
+        "flow_dup: { a: 1, a: 2 }\n",
+        "---\n",
+        "Body.\n",
+    );
+    let parsed = parse_doc(parser, "dups.md", doc, false, false);
+    let fm = parsed.frontmatter.as_ref().expect("frontmatter");
+    let dup_entries: Vec<(&[String], &str, usize)> = fm
+        .duplicate_keys
+        .iter()
+        .map(|d| (d.path.as_slice(), d.key.as_str(), d.spans.len()))
+        .collect();
+    assert_eq!(
+        dup_entries,
+        vec![
+            (&["items".to_owned(), "0".to_owned()][..], "dup", 2),
+            (&["flow_dup".to_owned()][..], "a", 2),
+        ]
+    );
+    let dup_diags = parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "duplicate-key")
+        .count();
+    assert_eq!(dup_diags, 2);
+}
+
+#[test]
+fn unterminated_frontmatter_never_claims_verified_trust_and_values_cap_bounds_containers() {
+    let parser = OkfParser::new();
+    let unterminated = concat!(
+        "---\n",
+        "type: Metric\n",
+        "verified:\n",
+        "  - by: human:alice@acme\n",
+        "    at: 2026-07-01T00:00:00Z\n",
+        "# Missing closing delimiter\n",
+    );
+    let parsed_unterm = parse_doc(parser, "unterm.md", unterminated, false, false);
+    assert_eq!(
+        parsed_unterm.trust.declared_trust_tier,
+        DeclaredTrustTier::Unverified
+    );
+    assert!(
+        parsed_unterm
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "frontmatter-unterminated")
+    );
+
+    // Exceed FRONTMATTER_VALUES_MAX (4096) with 4500 top-level keys and verify container is capped.
+    let mut big_fm = String::from("---\ntype: Metric\n");
+    for i in 0..4500usize {
+        let _ = writeln!(big_fm, "k{i}: v{i}");
+    }
+    big_fm.push_str("---\nBody.\n");
+    let parsed_big = parse_doc(parser, "big.md", &big_fm, false, false);
+    let fm = parsed_big.frontmatter.as_ref().expect("fm");
+    assert!(fm.partial_coverage);
+    assert!(
+        fm.raw_fields.len() <= okf_search_types::limits::FRONTMATTER_VALUES_MAX,
+        "raw_fields len {} exceeded FRONTMATTER_VALUES_MAX",
+        fm.raw_fields.len()
+    );
+}
+
 proptest! {
     #[test]
     fn parser_never_panics_and_emits_valid_spans(input in "\\PC{0,512}") {

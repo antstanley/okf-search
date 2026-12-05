@@ -258,6 +258,8 @@ pub struct EnumeratedBundle {
     pub coverage: Coverage,
     /// Explicit truncation notices if `CORPUS_FILES_MAX` or `CORPUS_WALK_ENTRIES_MAX` fired.
     pub truncations: Vec<Truncation>,
+    /// Whether the directory walk itself was cut short by `CORPUS_WALK_ENTRIES_MAX` or `CORPUS_FILES_MAX`.
+    pub walk_truncated: bool,
 }
 
 /// Bounded read result from `SourceProvider::read_bytes_bounded`.
@@ -277,6 +279,8 @@ pub enum SourceRead {
     },
     /// File does not exist.
     NotFound,
+    /// Per-operation source file or byte work budget was exhausted before reading this file.
+    BudgetExceeded,
 }
 
 /// Configurable per-operation work ceilings passed into `WorkBudget`.
@@ -457,6 +461,11 @@ impl WorkBudget {
 
 /// Driven filesystem/source provider port implemented by `FsSourceProvider` in `okf-search-store`.
 pub trait SourceProvider: Send + Sync {
+    /// Returns `true` if `bundle` is backed by a live external source (such as a local filesystem root).
+    fn has_bundle(&self, _bundle: &BundleKey) -> bool {
+        false
+    }
+
     /// Enumerates admitted entries inside one registered bundle.
     fn enumerate_bundle(
         &self,
@@ -599,6 +608,18 @@ pub struct IndexManifestHeader {
     pub excluded_paths: BTreeMap<BundleKey, BTreeSet<String>>,
 }
 
+/// Pre-analyzed per-region term frequencies persisted internally so ranked body search works at
+/// Stage 2 of sharded hydration (`regions-*`) and when raw `source_text` is omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RegionTerms {
+    /// Split-mode token count for BM25 length normalization.
+    pub token_len: u32,
+    /// Split-mode lowercase term frequencies (`term -> tf`).
+    pub split_tf: BTreeMap<String, u16>,
+    /// Identifier-mode whole-lexeme frequencies (`lexeme -> tf`).
+    pub ident_tf: BTreeMap<String, u16>,
+}
+
 /// Complete resolved record set for one indexed document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedDocument {
@@ -618,6 +639,9 @@ pub struct IndexedDocument {
     pub edges: Vec<RelationEdge>,
     /// Bounded body retrieval windows.
     pub regions: Vec<SourceRegion>,
+    /// Pre-analyzed per-region term maps aligned 1:1 with `regions` (strictly internal; not wire DTO).
+    #[serde(default)]
+    pub region_terms: Vec<RegionTerms>,
     /// Resolution dependencies for incremental repair.
     pub dependencies: DependencyRecord,
     /// Optional retained raw UTF-8 source text.
@@ -659,9 +683,11 @@ impl GenerationState {
             );
         }
         assert_eq!(files.len(), self.documents.len());
-        assert_eq!(
-            self.generation.counts.documents,
-            u64::try_from(self.documents.len()).unwrap_or(u64::MAX)
+        // Partially hydrated sharded generations may hold fewer loaded documents than `counts.documents`.
+        assert!(
+            self.shard_state.is_some()
+                || self.generation.counts.documents
+                    == u64::try_from(self.documents.len()).unwrap_or(u64::MAX)
         );
         IndexManifestHeader {
             generation_id: self.generation.generation_id.clone(),

@@ -484,7 +484,7 @@ pub struct RelationsRequest {
 
 /// Target address for a hash-verified `read` operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ReadTarget {
     /// Exact opaque entity identifier (`con_`, `doc_`, `sec_`, `src_`, `fn_`, `occ_`).
     Entity {

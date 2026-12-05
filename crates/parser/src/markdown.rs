@@ -60,6 +60,8 @@ struct WalkState<'a> {
     citation_item_start: Option<usize>,
     legacy_items: Vec<String>,
     link_limit_warned: bool,
+    link_depth: u32,
+    text_run: Option<(usize, usize)>,
 }
 
 /// Parses the Markdown body starting at `body_byte_start` using `pulldown-cmark` GFM mode.
@@ -99,11 +101,14 @@ pub fn parse_markdown_body(
         citation_item_start: None,
         legacy_items: Vec::new(),
         link_limit_warned: false,
+        link_depth: 0,
+        text_run: None,
     };
 
     for (event, range) in Parser::new_ext(body, opts).into_offset_iter() {
         handle_event(&mut ws, event, range, diagnostics);
     }
+    flush_text_run(&mut ws);
 
     finalize_section_spans(&mut ws.out.headings, full_text.len(), line_index);
     if !ws.legacy_items.is_empty() {
@@ -123,26 +128,41 @@ fn handle_event(
 
     match event {
         Event::Start(tag) => {
+            flush_text_run(ws);
             handle_start_tag(ws, tag, abs_start, abs_end, range.start, diagnostics);
         }
-        Event::End(tag_end) => handle_end_tag(ws, tag_end, abs_end, range.end, diagnostics),
-        Event::Text(t) | Event::Code(t) => {
+        Event::End(tag_end) => {
+            flush_text_run(ws);
+            handle_end_tag(ws, tag_end, abs_end, range.end, diagnostics);
+        }
+        Event::Text(t) => {
+            if let Some(ref mut hb) = ws.heading {
+                hb.text.push_str(&t);
+            }
+            record_plain_text_span(ws, &t, range);
+        }
+        Event::Code(t) => {
+            flush_text_run(ws);
             if let Some(ref mut hb) = ws.heading {
                 hb.text.push_str(&t);
             }
         }
         Event::SoftBreak | Event::HardBreak => {
+            flush_text_run(ws);
             if let Some(ref mut hb) = ws.heading {
                 hb.text.push(' ');
             }
         }
         Event::FootnoteReference(label) => {
+            flush_text_run(ws);
             ws.out.footnote_refs.push(ParsedFootnoteRef {
                 span: ws.line_index.span(abs_start, abs_end),
                 label: label.into_string(),
             });
         }
-        _ => {}
+        _ => {
+            flush_text_run(ws);
+        }
     }
 }
 
@@ -182,6 +202,7 @@ fn handle_start_tag(
             ws.code_block = Some((abs_start, info));
         }
         Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+            ws.link_depth = ws.link_depth.saturating_add(1);
             let max_links = usize::try_from(ws.limits.links_per_document_max).unwrap_or(usize::MAX);
             if ws.out.links.len() < max_links {
                 ws.out.links.push(ParsedLink {
@@ -272,6 +293,9 @@ fn handle_end_tag(
                 });
             }
         }
+        TagEnd::Link | TagEnd::Image => {
+            ws.link_depth = ws.link_depth.saturating_sub(1);
+        }
         TagEnd::FootnoteDefinition => {
             if let Some((label, start)) = ws.footnote_def.take() {
                 let entry = ws.footnote_dup_counts.entry(label.clone()).or_insert(0);
@@ -359,4 +383,95 @@ fn strip_list_marker(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("+ "))
         .unwrap_or(trimmed);
     stripped.trim().to_owned()
+}
+
+/// Buffers contiguous literal unescaped `Event::Text` spans outside code blocks and links so that
+/// OKF §5.1 `[^source-id]` citations without a body `[^source-id]:` footnote definition are
+/// still extracted (GFM `pulldown-cmark` only emits `Event::FootnoteReference` when defined).
+fn record_plain_text_span(ws: &mut WalkState<'_>, text: &str, range: std::ops::Range<usize>) {
+    if ws.code_block.is_some() || ws.link_depth > 0 {
+        flush_text_run(ws);
+        return;
+    }
+    let is_literal = ws.body.get(range.start..range.end) == Some(text);
+    if !is_literal {
+        flush_text_run(ws);
+        return;
+    }
+    match ws.text_run {
+        Some((start, end)) if end == range.start => {
+            ws.text_run = Some((start, range.end));
+        }
+        Some(_) => {
+            flush_text_run(ws);
+            ws.text_run = Some((range.start, range.end));
+        }
+        None => {
+            ws.text_run = Some((range.start, range.end));
+        }
+    }
+}
+
+fn is_backslash_escaped(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut cursor = pos;
+    while cursor > 0 {
+        cursor = cursor.saturating_sub(1);
+        if bytes[cursor] == b'\\' {
+            backslashes = backslashes.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    (backslashes & 1) == 1
+}
+
+fn flush_text_run(ws: &mut WalkState<'_>) {
+    let Some((run_start, run_end)) = ws.text_run.take() else {
+        return;
+    };
+    assert!(run_start <= run_end && run_end <= ws.body.len());
+    let body_bytes = ws.body.as_bytes();
+    let slice = &ws.body[run_start..run_end];
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let open_pos = run_start.saturating_add(i);
+        if bytes[i] == b'['
+            && bytes.get(i.saturating_add(1)) == Some(&b'^')
+            && !is_backslash_escaped(body_bytes, open_pos)
+        {
+            let label_start = i.saturating_add(2);
+            let mut j = label_start;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b']'
+                    || b == b'['
+                    || b == b'^'
+                    || b.is_ascii_whitespace()
+                    || b == b'\r'
+                    || b == b'\n'
+                {
+                    break;
+                }
+                j = j.saturating_add(1);
+            }
+            let close_pos = run_start.saturating_add(j);
+            if j > label_start
+                && bytes.get(j) == Some(&b']')
+                && !is_backslash_escaped(body_bytes, close_pos)
+            {
+                let label = &slice[label_start..j];
+                let abs_start = ws.body_offset.saturating_add(open_pos);
+                let abs_end = ws.body_offset.saturating_add(close_pos.saturating_add(1));
+                ws.out.footnote_refs.push(ParsedFootnoteRef {
+                    span: ws.line_index.span(abs_start, abs_end),
+                    label: label.to_owned(),
+                });
+                i = j.saturating_add(1);
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
 }

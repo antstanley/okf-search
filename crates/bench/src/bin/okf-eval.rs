@@ -202,6 +202,11 @@ fn cmd_run(
 }
 
 fn cmd_diff(baseline: &Path, candidate: &Path, tolerance: f64) -> Result<ExitCode, BenchError> {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(BenchError::Invalid(format!(
+            "tolerance must be a finite non-negative number, got {tolerance}"
+        )));
+    }
     let base: AccuracyRunReport = serde_json::from_str(&fs::read_to_string(baseline)?)?;
     let cand: AccuracyRunReport = serde_json::from_str(&fs::read_to_string(candidate)?)?;
     let regressions = diff_reports(&base, &cand, tolerance);

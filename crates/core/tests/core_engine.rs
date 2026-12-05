@@ -22,11 +22,13 @@ use okf_search_core::{
     open_from_shard_manifest,
 };
 use okf_search_types::{
-    BundleKey, BundleRegistration, DocumentKind, ErrorCode, FreshnessMode, LifecycleSummary,
-    LookupBy, LookupRequest, MutationOp, QueryLimits, ReadRequest, ReadTarget, RelativePath,
-    ResolutionMethod, ResourceKind, SearchIntent, SearchOptions, SearchRequest, ShardRole,
-    ShardedSnapshotOptions, SnapshotCompression, SnapshotOptions, SourceSpan, TargetState,
-    Timestamp, TrustSummary,
+    BundleKey, BundleRegistration, CountPrecision, DocumentKind, EntityKind, ErrorCode,
+    FreshnessMode, LifecycleSummary, LookupBy, LookupRequest, MutationOp, QueryFilters,
+    QueryLimits, RankingStrategy, ReadRequest, ReadTarget, RelationContext, RelationKind,
+    RelationsRequest, RelativePath, ResolutionMethod, ResourceKind, SearchGranularity,
+    SearchIntent, SearchOptions, SearchRequest, ShardRole, ShardedSnapshotOptions,
+    SnapshotCompression, SnapshotOptions, SourceSpan, TargetState, Timestamp, TraversalDirection,
+    TrustSummary,
 };
 use proptest::prelude::*;
 
@@ -580,6 +582,320 @@ fn sharded_progressive_hydration_attribution_and_payload_fitting() {
     let mut set = BTreeSet::new();
     set.insert(b);
     assert_eq!(set.len(), 1);
+}
+
+#[test]
+fn sharded_stage2_body_search_out_of_order_shards_and_lazy_single_bucket_read() {
+    let parser = StubOkfParser;
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").unwrap());
+    let mut store = MemoryStore::new();
+    let bk = BundleKey::parse("kb").unwrap();
+    let mut projector = Projector::new(&parser, &clock, ProjectorConfig::default());
+
+    let mut ops = vec![MutationOp::RegisterBundle {
+        bundle: BundleRegistration::with_defaults(bk.clone()),
+    }];
+    // Create enough documents across multiple buckets so single-bucket lazy loading leaves other buckets unloaded.
+    for i in 0..32u32 {
+        let extra = if i == 7 {
+            "Unique quantum_telemetry_signal phrase inside body region.\n"
+        } else {
+            "Routine operational metric documentation.\n"
+        };
+        ops.push(MutationOp::UpsertDocument {
+            bundle_key: bk.clone(),
+            relative_path: RelativePath::parse(format!("docs/doc-{i:02}.md")).unwrap(),
+            content: format!("---\ntype: Metric\ntitle: Doc {i}\n---\n# Overview\n\n{extra}"),
+        });
+    }
+    projector.apply_mutations(&mut store, &[], &ops).unwrap();
+
+    let state = store.snapshot().unwrap().state().clone();
+    let bundle = export_sharded_snapshot(
+        &state,
+        ShardedSnapshotOptions {
+            include_source_text: true,
+            include_deps: false,
+            compression: SnapshotCompression::Deflate,
+            target_shard_raw_bytes: 65_536,
+        },
+    )
+    .unwrap();
+
+    // Load `Regions` shards BEFORE `Meta` shards (out-of-order parallel hydration) and NO `Source` shards.
+    let mut hydrated = open_from_shard_manifest(&bundle.manifest_bytes).unwrap();
+    assert!(hydrated.manifest_header().is_ok());
+    for role in [ShardRole::Regions, ShardRole::Meta] {
+        for sf in bundle.shards.iter().filter(|s| s.descriptor.role == role) {
+            load_shard_into_store(&mut hydrated, &sf.bytes).unwrap();
+        }
+    }
+
+    let qctx = QueryContext {
+        clock: &clock,
+        source: &NullSourceProvider,
+        default_freshness: FreshnessMode::Unchecked,
+        as_of_override: None,
+        work_limits: WorkLimits::default(),
+    };
+
+    // Stage-2 body search MUST find `quantum_telemetry_signal` without any `source` shards loaded!
+    let mut stage2_req = SearchRequest::new("quantum_telemetry_signal");
+    stage2_req.intent = Some(SearchIntent::Terms);
+    stage2_req.options = Some(SearchOptions {
+        ranking: Some(RankingStrategy::Body),
+        ..SearchOptions::default()
+    });
+    let stage2 = QueryEngine::search(&hydrated, &stage2_req, &qctx).unwrap();
+    assert_eq!(stage2.items.len(), 1);
+    assert_eq!(stage2.items[0].relative_path.as_str(), "docs/doc-07.md");
+    assert_eq!(stage2.total_matches, CountPrecision::Exact { value: 1 });
+
+    // Reading doc-07 BEFORE its source shard loads returns SourceUnavailable.
+    let read_req = ReadRequest {
+        target: ReadTarget::Coordinates {
+            bundle_key: bk.clone(),
+            relative_path: RelativePath::parse("docs/doc-07.md").unwrap(),
+            lines: None,
+        },
+        context_lines: None,
+        max_bytes: None,
+        as_of: None,
+    };
+    let unavail = QueryEngine::read(&hydrated, &read_req, &qctx).unwrap_err();
+    assert_eq!(unavail.code(), ErrorCode::SourceUnavailable);
+
+    // Load ONLY doc-07's single `source` bucket -> `read()` MUST succeed!
+    let target_bucket = shard_bucket(
+        &bk,
+        &RelativePath::parse("docs/doc-07.md").unwrap(),
+        bundle.manifest.shard_count,
+    );
+    let src_shard = bundle
+        .shards
+        .iter()
+        .find(|s| s.descriptor.role == ShardRole::Source && s.descriptor.bucket == target_bucket)
+        .expect("target source shard");
+    load_shard_into_store(&mut hydrated, &src_shard.bytes).unwrap();
+
+    let read_ok = QueryEngine::read(&hydrated, &read_req, &qctx).unwrap();
+    assert_eq!(read_ok.excerpts.len(), 1);
+    assert!(
+        read_ok.excerpts[0]
+            .text
+            .contains("quantum_telemetry_signal")
+    );
+}
+
+#[test]
+fn incremental_parity_trailing_dir_retitle_display_and_index_removal() {
+    let parser = StubOkfParser;
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").unwrap());
+    let mut store = MemoryStore::new();
+    let bk = BundleKey::parse("acme").unwrap();
+    let mut projector = Projector::new(&parser, &clock, ProjectorConfig::default());
+
+    projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[
+                MutationOp::RegisterBundle {
+                    bundle: BundleRegistration::with_defaults(bk.clone()),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("a.md").unwrap(),
+                    content: "---\ntype: Metric\ntitle: Doc A\n---\n# Links\nSee [Dir](sub/).\nSee [Target](target.md).\n".to_owned(),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("target.md").unwrap(),
+                    content: "---\ntype: Metric\ntitle: Initial Title\n---\nBody.\n".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Edge display reflects target concept's title, and `sub/` is initially Missing.
+    let snap1 = store.snapshot().unwrap();
+    let doc_a1 = &snap1.state().documents
+        [&okf_search_types::DocumentKey::new(bk.clone(), RelativePath::parse("a.md").unwrap())];
+    let target_edge1 = doc_a1
+        .edges
+        .iter()
+        .find(|e| e.kind == RelationKind::LinksTo && e.target_state == TargetState::Resolved)
+        .expect("resolved edge to target");
+    assert_eq!(target_edge1.to_display, "Initial Title");
+    assert!(
+        doc_a1
+            .occurrences
+            .iter()
+            .any(|o| o.raw_destination == "sub/" && o.resolution.state == TargetState::Missing)
+    );
+    drop(snap1);
+
+    // 1. Retitle target.md -> a.md rebinds and `to_display` updates to "Renamed Title".
+    let rep_retitle = projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[MutationOp::UpsertDocument {
+                bundle_key: bk.clone(),
+                relative_path: RelativePath::parse("target.md").unwrap(),
+                content: "---\ntype: Metric\ntitle: Renamed Title\n---\nBody.\n".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(rep_retitle.rebound_documents, 1);
+    let snap2 = store.snapshot().unwrap();
+    let doc_a2 = &snap2.state().documents
+        [&okf_search_types::DocumentKey::new(bk.clone(), RelativePath::parse("a.md").unwrap())];
+    let target_edge2 = doc_a2
+        .edges
+        .iter()
+        .find(|e| e.kind == RelationKind::LinksTo && e.target_state == TargetState::Resolved)
+        .expect("resolved edge after retitle");
+    assert_eq!(target_edge2.to_display, "Renamed Title");
+    drop(snap2);
+
+    // 2. Create `sub/leaf.md` -> `sub/` in a.md MUST rebind from Missing -> Directory!
+    let rep_dir = projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[MutationOp::UpsertDocument {
+                bundle_key: bk.clone(),
+                relative_path: RelativePath::parse("sub/leaf.md").unwrap(),
+                content: "---\ntype: Metric\ntitle: Leaf\n---\nLeaf body.\n".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(rep_dir.rebound_documents, 1);
+    let snap3 = store.snapshot().unwrap();
+    let doc_a3 = &snap3.state().documents
+        [&okf_search_types::DocumentKey::new(bk.clone(), RelativePath::parse("a.md").unwrap())];
+    assert!(
+        doc_a3
+            .occurrences
+            .iter()
+            .any(|o| o.raw_destination == "sub/" && o.resolution.state == TargetState::Directory)
+    );
+    drop(snap3);
+
+    // 3. Removing a non-existent path reports `removed_documents == 0`.
+    let rep_noop = projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[MutationOp::RemoveDocument {
+                bundle_key: bk,
+                relative_path: RelativePath::parse("does-not-exist.md").unwrap(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(rep_noop.removed_documents, 0);
+}
+
+#[test]
+fn planner_honors_auto_ranking_section_filter_and_section_owned_relation_context() {
+    let parser = StubOkfParser;
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").unwrap());
+    let mut store = MemoryStore::new();
+    let bk = BundleKey::parse("acme").unwrap();
+    let mut projector = Projector::new(&parser, &clock, ProjectorConfig::default());
+
+    projector
+        .apply_mutations(
+            &mut store,
+            &[],
+            &[
+                MutationOp::RegisterBundle {
+                    bundle: BundleRegistration::with_defaults(bk.clone()),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("metrics/margin.md").unwrap(),
+                    content: "---\ntype: Metric\ntitle: Margin\n---\n# Definition\n\nMargin links to [Revenue](revenue.md) with body_only_token.\n".to_owned(),
+                },
+                MutationOp::UpsertDocument {
+                    bundle_key: bk.clone(),
+                    relative_path: RelativePath::parse("metrics/revenue.md").unwrap(),
+                    content: "---\ntype: Metric\ntitle: Revenue\n---\nRecognized revenue.\n".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let qctx = QueryContext {
+        clock: &clock,
+        source: &NullSourceProvider,
+        default_freshness: FreshnessMode::Unchecked,
+        as_of_override: None,
+        work_limits: WorkLimits::default(),
+    };
+
+    // 1. Auto intent with explicit `ranking: Metadata` must NOT match `body_only_token`.
+    let mut meta_req = SearchRequest::new("body_only_token");
+    meta_req.intent = Some(SearchIntent::Auto);
+    meta_req.options = Some(SearchOptions {
+        ranking: Some(RankingStrategy::Metadata),
+        ..SearchOptions::default()
+    });
+    let meta_only = QueryEngine::search(&store, &meta_req, &qctx).unwrap();
+    assert_eq!(meta_only.items.len(), 0);
+
+    // 2. Section granularity with `entity_kinds: [Section]` must return matching sections!
+    let mut sec_req = SearchRequest::new("body_only_token");
+    sec_req.intent = Some(SearchIntent::Auto);
+    sec_req.granularity = Some(SearchGranularity::Section);
+    sec_req.filters = Some(QueryFilters {
+        entity_kinds: vec![EntityKind::Section],
+        ..QueryFilters::default()
+    });
+    let section_hits = QueryEngine::search(&store, &sec_req, &qctx).unwrap();
+    assert_eq!(section_hits.items.len(), 1);
+    assert_eq!(section_hits.items[0].entity_kind, EntityKind::Section);
+    assert!(section_hits.items[0].metadata_inherited);
+
+    // 3. `relation_context: Links` on concept search must surface links authored inside `# Definition`!
+    let mut enrich_req = SearchRequest::new("Margin");
+    enrich_req.intent = Some(SearchIntent::Auto);
+    enrich_req.granularity = Some(SearchGranularity::Concept);
+    enrich_req.options = Some(SearchOptions {
+        relation_context: Some(RelationContext::Links),
+        ..SearchOptions::default()
+    });
+    let enriched = QueryEngine::search(&store, &enrich_req, &qctx).unwrap();
+    assert_ne!(enriched.edges.len(), 0);
+    assert!(
+        enriched
+            .items
+            .iter()
+            .any(|i| i.connected && i.title == "Revenue")
+    );
+
+    // 4. `relations` with `kinds: [LinksTo]` must match only exact LinksTo occurrences.
+    let sec_id = section_hits.items[0].entity_id.clone();
+    let rel = QueryEngine::relations(
+        &store,
+        &RelationsRequest {
+            seed_id: sec_id,
+            direction: Some(TraversalDirection::Out),
+            kinds: vec![RelationKind::LinksTo],
+            field_roles: Vec::new(),
+            target_states: Vec::new(),
+            depth: Some(1),
+            filters: None,
+            limits: None,
+            as_of: None,
+        },
+        &qctx,
+    )
+    .unwrap();
+    assert_eq!(rel.edges.len(), 1);
+    assert_eq!(rel.occurrences.len(), 1);
+    assert_eq!(rel.occurrences[0].raw_destination, "revenue.md");
 }
 
 proptest! {

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use okf_search::{
-    ContentStaleness, DeclaredTrustTier, DetailLevel, DiagnosticSeverity, EntityKind, FieldRole,
-    FreshnessMode, LookupBy, RelationContext, RelationKind, SearchGranularity, SearchIntent,
-    SnapshotCompression, TargetState, TraversalDirection,
+    AnalysisMode, ContentStaleness, DeclaredTrustTier, DetailLevel, DiagnosticSeverity, EntityKind,
+    FieldNormalization, FieldRole, FreshnessMode, LookupBy, RankingStrategy, RelationContext,
+    RelationKind, SearchGranularity, SearchIntent, SnapshotCompression, TargetState,
+    TraversalDirection,
 };
 
 use crate::render::OutputFormat;
@@ -228,6 +229,9 @@ pub(crate) struct FilterArgs {
     /// Restrict to specific declared trust tiers.
     #[arg(long = "trust-tier", value_enum)]
     pub trust_tiers: Vec<CliTrustTier>,
+    /// Restrict by `trust.verification_metadata_valid` (`true` or `false`).
+    #[arg(long)]
+    pub verification_valid: Option<bool>,
     /// Restrict to specific evaluated content staleness states.
     #[arg(long = "staleness", value_enum)]
     pub staleness: Vec<CliStaleness>,
@@ -263,6 +267,18 @@ pub(crate) struct SearchArgs {
     /// Evidence detail richness (`compact` default in CLI; `evidence` for multi-region).
     #[arg(long, value_enum, default_value_t = CliDetail::Compact)]
     pub detail: CliDetail,
+    /// Analysis mode (`split` or `identifiers`).
+    #[arg(long, value_enum)]
+    pub analysis: Option<CliAnalysis>,
+    /// Ranking strategy (`auto`, `fusion`, `metadata`, `body`).
+    #[arg(long, value_enum)]
+    pub ranking: Option<CliRanking>,
+    /// Field normalization (`combined`, `bm25f`).
+    #[arg(long, value_enum)]
+    pub normalization: Option<CliNormalization>,
+    /// Disable explicit `index.md` navigation credit.
+    #[arg(long)]
+    pub no_navigation_credit: bool,
     /// Optional relation neighbor enrichment (`none`, `links`, `citations`, `both`).
     #[arg(long, value_enum)]
     pub relation_context: Option<CliRelationContext>,
@@ -596,6 +612,9 @@ pub(crate) enum CliFieldRole {
     Executor,
     /// `attester` field.
     Attester,
+    /// `sources[].resource` field.
+    #[value(name = "source_resource")]
+    SourceResource,
 }
 
 impl From<CliFieldRole> for FieldRole {
@@ -604,6 +623,67 @@ impl From<CliFieldRole> for FieldRole {
             CliFieldRole::Computation => Self::Computation,
             CliFieldRole::Executor => Self::Executor,
             CliFieldRole::Attester => Self::Attester,
+            CliFieldRole::SourceResource => Self::SourceResource,
+        }
+    }
+}
+
+/// CLI `search --analysis` values.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliAnalysis {
+    /// Split identifiers and lowercase terms.
+    Split,
+    /// Preserve whole lexemes.
+    Identifiers,
+}
+
+impl From<CliAnalysis> for AnalysisMode {
+    fn from(value: CliAnalysis) -> Self {
+        match value {
+            CliAnalysis::Split => Self::Split,
+            CliAnalysis::Identifiers => Self::Identifiers,
+        }
+    }
+}
+
+/// CLI `search --ranking` values.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliRanking {
+    /// Automatic planner strategy.
+    Auto,
+    /// Metadata + body fusion.
+    Fusion,
+    /// Metadata channel only.
+    Metadata,
+    /// Body channel only.
+    Body,
+}
+
+impl From<CliRanking> for RankingStrategy {
+    fn from(value: CliRanking) -> Self {
+        match value {
+            CliRanking::Auto => Self::Auto,
+            CliRanking::Fusion => Self::Fusion,
+            CliRanking::Metadata => Self::Metadata,
+            CliRanking::Body => Self::Body,
+        }
+    }
+}
+
+/// CLI `search --normalization` values.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliNormalization {
+    /// Combined per-field scoring.
+    Combined,
+    /// Cross-field BM25F normalization.
+    Bm25f,
+}
+
+impl From<CliNormalization> for FieldNormalization {
+    fn from(value: CliNormalization) -> Self {
+        match value {
+            CliNormalization::Combined => Self::Combined,
+            CliNormalization::Bm25f => Self::Bm25f,
         }
     }
 }

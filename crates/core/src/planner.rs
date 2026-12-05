@@ -7,15 +7,15 @@ use okf_search_types::{
     AnalysisMode, CountPrecision, DetailLevel, DocumentKey, DocumentKind, EntityId, EntityKind,
     ExcerptRole, FieldNormalization, LineSpan, OccurrenceKind, RankingStrategy, RelationContext,
     RelationEdge, RelationKind, RetrievalPlan, RetrievalRoute, SearchGranularity, SearchIntent,
-    SearchItem, SearchRequest, SearchResult, SourceRegion, TargetState, TermMatch, Timestamp,
-    TruncationKind, limits,
+    SearchItem, SearchRequest, SearchResult, ShardRole, SourceRegion, TargetState, TermMatch,
+    Timestamp, Truncation, TruncationKind, limits,
 };
 
 use crate::analyzer::{analyze_query_split, tokenize_identifiers, tokenize_split};
 use crate::body_index::{BodyIndex, BodyRegionHit};
 use crate::evidence::{EvidenceContext, merge_changed_paths};
 use crate::filters::CompiledFilters;
-use crate::metadata_index::MetadataIndex;
+use crate::metadata_index::{MetadataIndex, required_term_count};
 use crate::payload::fit_search_result;
 use crate::ports::{IndexSnapshot, IndexedDocument, WorkBudget};
 use crate::positional::{
@@ -51,6 +51,7 @@ pub fn execute_search(
     budget: &mut WorkBudget,
     limit: u32,
     max_bytes: u64,
+    extra_truncations: Vec<Truncation>,
 ) -> Result<SearchResult, crate::error::CoreError> {
     let intent = request.intent.unwrap_or(SearchIntent::Auto);
     let granularity = request.granularity.unwrap_or(SearchGranularity::Concept);
@@ -70,6 +71,7 @@ pub fn execute_search(
     let candidates = dispatch_intent_candidates(
         request,
         intent,
+        granularity,
         &opts,
         &analyzed_terms,
         state,
@@ -98,10 +100,11 @@ pub fn execute_search(
     let total_found = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut truncations = budget.truncations();
+    truncations.extend(extra_truncations);
     if ranked.len() > limit_usize {
         let omitted = u64::try_from(ranked.len().saturating_sub(limit_usize)).unwrap_or(1);
         ranked.truncate(limit_usize);
-        truncations.push(okf_search_types::Truncation::new(
+        truncations.push(Truncation::new(
             TruncationKind::Results,
             u64::from(limit),
             Some(omitted),
@@ -123,7 +126,7 @@ pub fn execute_search(
         );
     }
 
-    let total_matches = compute_search_count_precision(total_found, budget, &context);
+    let total_matches = compute_search_count_precision(total_found, intent, budget, &context);
     let plan = opts.explain.unwrap_or(false).then(|| RetrievalPlan {
         query: request.query.clone(),
         effective_intent: intent,
@@ -154,6 +157,7 @@ pub fn execute_search(
 fn dispatch_intent_candidates(
     request: &SearchRequest,
     intent: SearchIntent,
+    granularity: SearchGranularity,
     opts: &okf_search_types::SearchOptions,
     analyzed_terms: &[String],
     state: &crate::ports::GenerationState,
@@ -176,6 +180,8 @@ fn dispatch_intent_candidates(
             &request.query,
             analyzed_terms,
             analysis,
+            ranking,
+            granularity,
             normalization,
             term_match,
             nav_credit_enabled,
@@ -192,6 +198,7 @@ fn dispatch_intent_candidates(
             analyzed_terms,
             analysis,
             ranking,
+            granularity,
             normalization,
             term_match,
             nav_credit_enabled,
@@ -209,6 +216,7 @@ fn dispatch_intent_candidates(
             plan_positional_phrase(
                 analyzed_terms,
                 opts.phrase_gap.unwrap_or(limits::PHRASE_GAP_DEFAULT),
+                granularity,
                 state,
                 body_index,
                 filters,
@@ -222,6 +230,7 @@ fn dispatch_intent_candidates(
             plan_positional_near(
                 analyzed_terms,
                 opts.near_window.unwrap_or(limits::NEAR_WINDOW_DEFAULT),
+                granularity,
                 state,
                 body_index,
                 filters,
@@ -235,6 +244,7 @@ fn dispatch_intent_candidates(
             plan_literal(
                 &request.query,
                 opts.ignore_case.unwrap_or(false),
+                granularity,
                 state,
                 filters,
                 as_of,
@@ -245,15 +255,42 @@ fn dispatch_intent_candidates(
     }
 }
 
+fn doc_eligible_for_granularity(
+    doc: &IndexedDocument,
+    granularity: SearchGranularity,
+    filters: &CompiledFilters,
+    as_of: &Timestamp,
+) -> bool {
+    match granularity {
+        SearchGranularity::Concept => filters.matches_document(doc, as_of),
+        SearchGranularity::Section => {
+            if doc.sections.is_empty() {
+                filters.matches_document(doc, as_of)
+            } else {
+                doc.sections
+                    .iter()
+                    .any(|s| filters.matches_section(doc, s, as_of))
+            }
+        }
+    }
+}
+
 fn compute_search_count_precision(
     total_found: u64,
+    intent: SearchIntent,
     budget: &WorkBudget,
     context: &okf_search_types::ResultContext,
 ) -> CountPrecision {
+    let required_roles: &[ShardRole] = match intent {
+        SearchIntent::Phrase | SearchIntent::Near | SearchIntent::Literal => {
+            &[ShardRole::Meta, ShardRole::Regions, ShardRole::Source]
+        }
+        SearchIntent::Auto | SearchIntent::Terms => &[ShardRole::Meta, ShardRole::Regions],
+    };
     let partial_shards = context
         .shard_state
         .as_ref()
-        .is_some_and(|s| !s.unloaded_roles.is_empty());
+        .is_some_and(|s| required_roles.iter().any(|r| s.unloaded_roles.contains(r)));
     if budget.is_truncated() || partial_shards {
         if total_found == 0 {
             CountPrecision::Unknown
@@ -300,6 +337,8 @@ fn plan_auto(
     raw_query: &str,
     terms: &[String],
     analysis: AnalysisMode,
+    ranking: RankingStrategy,
+    granularity: SearchGranularity,
     normalization: FieldNormalization,
     term_match: TermMatch,
     nav_credit_enabled: bool,
@@ -315,46 +354,53 @@ fn plan_auto(
     let mut map: BTreeMap<DocumentKey, CandidateScore> = BTreeMap::new();
     let trimmed = raw_query.trim();
 
-    // Exact priority lane: EntityId -> concept_key -> exact title.
-    if let Ok(eid) = EntityId::parse(trimmed)
-        && let Some(dk) = metadata_index.doc_by_entity_id(&eid)
-        && state
-            .documents
-            .get(dk)
-            .is_some_and(|d| filters.matches_document(d, as_of))
-    {
-        routes.push(RetrievalRoute::ExactId);
-        insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 30.0);
-    }
-    for dk in metadata_index.docs_by_concept_key(trimmed) {
-        if state
-            .documents
-            .get(dk)
-            .is_some_and(|d| filters.matches_document(d, as_of))
+    // Exact priority lane: EntityId -> concept_key -> exact title (only when metadata lane active).
+    if !matches!(ranking, RankingStrategy::Body) {
+        if let Ok(eid) = EntityId::parse(trimmed)
+            && let Some(dk) = metadata_index.doc_by_entity_id(&eid)
+            && state
+                .documents
+                .get(dk)
+                .is_some_and(|d| doc_eligible_for_granularity(d, granularity, filters, as_of))
         {
-            if !routes.contains(&RetrievalRoute::ExactKey) {
-                routes.push(RetrievalRoute::ExactKey);
-            }
-            insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 20.0);
+            routes.push(RetrievalRoute::ExactId);
+            insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 30.0);
         }
-    }
-    for dk in metadata_index.docs_by_title(trimmed) {
-        if state
-            .documents
-            .get(dk)
-            .is_some_and(|d| filters.matches_document(d, as_of))
-        {
-            if !routes.contains(&RetrievalRoute::ExactTitle) {
-                routes.push(RetrievalRoute::ExactTitle);
+        for dk in metadata_index.docs_by_concept_key(trimmed) {
+            if state
+                .documents
+                .get(dk)
+                .is_some_and(|d| doc_eligible_for_granularity(d, granularity, filters, as_of))
+            {
+                if !routes.contains(&RetrievalRoute::ExactKey) {
+                    routes.push(RetrievalRoute::ExactKey);
+                }
+                insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 20.0);
             }
-            insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 10.0);
+        }
+        for dk in metadata_index.docs_by_title(trimmed) {
+            if state
+                .documents
+                .get(dk)
+                .is_some_and(|d| doc_eligible_for_granularity(d, granularity, filters, as_of))
+            {
+                if !routes.contains(&RetrievalRoute::ExactTitle) {
+                    routes.push(RetrievalRoute::ExactTitle);
+                }
+                insert_exact_hit(&mut map, dk, EXACT_LANE_BOOST + 10.0);
+            }
         }
     }
 
+    let effective_ranking = match ranking {
+        RankingStrategy::Auto => RankingStrategy::Fusion,
+        explicit => explicit,
+    };
     let fused = plan_terms(
         terms,
         analysis,
-        RankingStrategy::Fusion,
+        effective_ranking,
+        granularity,
         normalization,
         term_match,
         nav_credit_enabled,
@@ -387,6 +433,7 @@ fn plan_terms(
     terms: &[String],
     analysis: AnalysisMode,
     ranking: RankingStrategy,
+    granularity: SearchGranularity,
     normalization: FieldNormalization,
     term_match: TermMatch,
     nav_credit_enabled: bool,
@@ -412,7 +459,7 @@ fn plan_terms(
             if !state
                 .documents
                 .get(&hit.doc_key)
-                .is_some_and(|d| filters.matches_document(d, as_of))
+                .is_some_and(|d| doc_eligible_for_granularity(d, granularity, filters, as_of))
             {
                 continue;
             }
@@ -437,12 +484,16 @@ fn plan_terms(
             let Some(doc) = state.documents.get(&doc_key) else {
                 continue;
             };
+            // Spec 04: navigation credit transfers bounded credit from `index.md` entries only.
             if nav_credit_enabled
-                && matches!(doc.record.kind, DocumentKind::Index | DocumentKind::Log)
+                && doc.record.kind == DocumentKind::Index
                 && apply_navigation_credit(
                     &doc_key,
                     doc,
                     terms,
+                    analysis,
+                    term_match,
+                    granularity,
                     state,
                     metadata_index,
                     filters,
@@ -452,7 +503,7 @@ fn plan_terms(
             {
                 *nav_credit_applied = true;
             }
-            if !filters.matches_document(doc, as_of) {
+            if !doc_eligible_for_granularity(doc, granularity, filters, as_of) {
                 continue;
             }
             let (selected, omitted) = BodyIndex::select_complementary_regions(&hits);
@@ -479,11 +530,14 @@ fn plan_terms(
     sort_candidates(map.into_values().collect())
 }
 
-#[allow(clippy::too_many_arguments)] // Evaluates single-link navigation lines in index.md/log.md for eligible targets.
+#[allow(clippy::too_many_arguments)] // Evaluates single-link navigation lines in index.md for eligible targets.
 fn apply_navigation_credit(
     nav_key: &DocumentKey,
     nav_doc: &IndexedDocument,
     query_terms: &[String],
+    analysis: AnalysisMode,
+    term_match: TermMatch,
+    granularity: SearchGranularity,
     state: &crate::ports::GenerationState,
     metadata_index: &MetadataIndex,
     filters: &CompiledFilters,
@@ -497,6 +551,7 @@ fn apply_navigation_credit(
     if query_set.is_empty() {
         return false;
     }
+    let min_required = required_term_count(term_match, query_set.len());
 
     // Group resolved links_to occurrences by one-based line number; require EXACTLY one link on the line.
     let mut links_per_line: BTreeMap<u32, Vec<&okf_search_types::ReferenceOccurrence>> =
@@ -530,7 +585,7 @@ fn apply_navigation_credit(
             continue;
         };
         if target_doc.record.kind != DocumentKind::Concept
-            || !filters.matches_document(target_doc, as_of)
+            || !doc_eligible_for_granularity(target_doc, granularity, filters, as_of)
         {
             continue;
         }
@@ -538,18 +593,27 @@ fn apply_navigation_credit(
         let Some(line_text) = lines.get(line_idx) else {
             continue;
         };
-        let line_terms: BTreeSet<String> = tokenize_split(line_text)
-            .into_iter()
-            .map(|t| t.text)
-            .collect();
-        let hits = query_set
-            .iter()
-            .filter(|q| line_terms.contains(**q))
-            .count();
-        if hits == 0 {
+        let line_terms: BTreeSet<String> = match analysis {
+            AnalysisMode::Split => tokenize_split(line_text)
+                .into_iter()
+                .map(|t| t.text)
+                .collect(),
+            AnalysisMode::Identifiers => tokenize_identifiers(line_text)
+                .into_iter()
+                .map(|t| t.text)
+                .collect(),
+        };
+        let hits = u32::try_from(
+            query_set
+                .iter()
+                .filter(|q| line_terms.contains(**q))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        if hits < min_required {
             continue;
         }
-        let bonus = NAV_CREDIT_BONUS * f64::from(u32::try_from(hits).unwrap_or(1));
+        let bonus = NAV_CREDIT_BONUS * f64::from(hits.max(1));
         let entry = candidates
             .entry(target_key.clone())
             .or_insert_with(|| empty_candidate(target_key.clone()));
@@ -566,6 +630,7 @@ fn apply_navigation_credit(
 fn plan_positional_phrase(
     lexemes: &[String],
     phrase_gap: u32,
+    granularity: SearchGranularity,
     state: &crate::ports::GenerationState,
     body_index: &BodyIndex,
     filters: &CompiledFilters,
@@ -580,7 +645,7 @@ fn plan_positional_phrase(
         let Some(doc) = state.documents.get(&doc_key) else {
             continue;
         };
-        if !filters.matches_document(doc, as_of) {
+        if !doc_eligible_for_granularity(doc, granularity, filters, as_of) {
             continue;
         }
         let Some(text) = evidence.capture_verified_text(&doc_key, doc, budget)? else {
@@ -608,6 +673,7 @@ fn plan_positional_phrase(
 fn plan_positional_near(
     lexemes: &[String],
     near_window: u32,
+    granularity: SearchGranularity,
     state: &crate::ports::GenerationState,
     body_index: &BodyIndex,
     filters: &CompiledFilters,
@@ -622,7 +688,7 @@ fn plan_positional_near(
         let Some(doc) = state.documents.get(&doc_key) else {
             continue;
         };
-        if !filters.matches_document(doc, as_of) {
+        if !doc_eligible_for_granularity(doc, granularity, filters, as_of) {
             continue;
         }
         let Some(text) = evidence.capture_verified_text(&doc_key, doc, budget)? else {
@@ -650,6 +716,7 @@ fn plan_positional_near(
 fn plan_literal(
     needle: &str,
     ignore_case: bool,
+    granularity: SearchGranularity,
     state: &crate::ports::GenerationState,
     filters: &CompiledFilters,
     as_of: &Timestamp,
@@ -659,7 +726,9 @@ fn plan_literal(
     let mut witnesses_so_far: u32 = 0;
     let mut out = Vec::new();
     for (doc_key, doc) in &state.documents {
-        if doc.record.kind == DocumentKind::Artifact || !filters.matches_document(doc, as_of) {
+        if doc.record.kind == DocumentKind::Artifact
+            || !doc_eligible_for_granularity(doc, granularity, filters, as_of)
+        {
             continue;
         }
         let Some(text) = evidence.capture_verified_text(doc_key, doc, budget)? else {
@@ -714,6 +783,9 @@ fn build_ranked_items(
             )?;
             if !sec_items.is_empty() {
                 items.extend(sec_items);
+                continue;
+            }
+            if !filters.matches_document(doc, as_of) {
                 continue;
             }
         }
@@ -834,6 +906,13 @@ fn collect_candidate_excerpts(
     Ok(excerpts)
 }
 
+struct SectionSliceTarget<'a> {
+    section: &'a okf_search_types::Section,
+    lines: Option<LineSpan>,
+    table_header_span: Option<okf_search_types::SourceSpan>,
+    fence_info: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)] // Builds section-granularity SearchItems inheriting concept metadata.
 fn build_section_items(
     cand: &CandidateScore,
@@ -845,14 +924,19 @@ fn build_section_items(
     evidence: &mut EvidenceContext<'_>,
     budget: &mut WorkBudget,
 ) -> Result<Vec<SearchItem>, crate::error::CoreError> {
-    let mut target_sections: Vec<(&okf_search_types::Section, Option<LineSpan>)> = Vec::new();
+    let mut target_sections: Vec<SectionSliceTarget<'_>> = Vec::new();
     let mut seen_sec_ids = BTreeSet::new();
 
     for w in &cand.witnesses {
         if let Some(sec) = section_covering(doc, w.span.byte_start)
             && seen_sec_ids.insert(sec.id.as_str())
         {
-            target_sections.push((sec, Some(w.span.line_span())));
+            target_sections.push(SectionSliceTarget {
+                section: sec,
+                lines: Some(w.span.line_span()),
+                table_header_span: None,
+                fence_info: None,
+            });
         }
     }
     for reg in &cand.regions {
@@ -862,21 +946,32 @@ fn build_section_items(
             .find(|s| s.id.as_str() == reg.owner_id.as_str())
             && seen_sec_ids.insert(sec.id.as_str())
         {
-            target_sections.push((sec, Some(reg.span.line_span())));
+            target_sections.push(SectionSliceTarget {
+                section: sec,
+                lines: Some(reg.span.line_span()),
+                table_header_span: reg.table_header_span,
+                fence_info: reg.fence_info.clone(),
+            });
         }
     }
     if target_sections.is_empty()
         && let Some(first) = doc.sections.first()
     {
-        target_sections.push((first, None));
+        target_sections.push(SectionSliceTarget {
+            section: first,
+            lines: None,
+            table_header_span: None,
+            fence_info: None,
+        });
     }
 
     let mut out = Vec::new();
-    for (sec, maybe_lines) in target_sections {
+    for target in target_sections {
+        let sec = target.section;
         if !filters.matches_section(doc, sec, as_of) {
             continue;
         }
-        let slice_lines = maybe_lines.unwrap_or_else(|| sec.span.line_span());
+        let slice_lines = target.lines.unwrap_or_else(|| sec.span.line_span());
         let ctx = if detail == DetailLevel::Compact {
             0
         } else {
@@ -890,8 +985,8 @@ fn build_section_items(
             slice_lines,
             ctx,
             sec.heading_ancestry.clone(),
-            None,
-            None,
+            target.table_header_span,
+            target.fence_info,
             budget,
         )? {
             excerpts.push(ex);
@@ -918,10 +1013,36 @@ fn enrich_with_relations(
     budget: &mut WorkBudget,
 ) {
     let mut existing_ids: BTreeSet<EntityId> = items.iter().map(|i| i.entity_id.clone()).collect();
-    let seed_ids: Vec<EntityId> = existing_ids.iter().cloned().collect();
+    let mut seed_doc_keys: BTreeSet<DocumentKey> = BTreeSet::new();
+    let mut seed_owners: BTreeSet<EntityId> = BTreeSet::new();
+    for item in items.iter() {
+        seed_owners.insert(item.entity_id.clone());
+        let dk = DocumentKey::new(item.bundle_key.clone(), item.relative_path.clone());
+        seed_doc_keys.insert(dk.clone());
+        // Include section/footnote owners belonging to concept/document seeds so links and
+        // citations authored under Markdown headings are surfaced in `relation_context`.
+        if item.entity_kind != EntityKind::Section
+            && let Some(doc) = state.documents.get(&dk)
+        {
+            seed_owners.insert(doc.record.id.to_entity_id());
+            for sec in &doc.sections {
+                seed_owners.insert(sec.id.to_entity_id());
+            }
+            for fdef in &doc.footnotes {
+                seed_owners.insert(fdef.id.to_entity_id());
+            }
+        }
+    }
     let mut added_items = Vec::new();
+    let mut capped = false;
 
-    for doc in state.documents.values() {
+    for dk in &seed_doc_keys {
+        if capped {
+            break;
+        }
+        let Some(doc) = state.documents.get(dk) else {
+            continue;
+        };
         for edge in &doc.edges {
             let kind_ok = match relation_ctx {
                 RelationContext::None => false,
@@ -931,10 +1052,7 @@ fn enrich_with_relations(
                     matches!(edge.kind, RelationKind::LinksTo | RelationKind::Cites)
                 }
             };
-            if !kind_ok {
-                continue;
-            }
-            if !seed_ids.contains(&edge.from_id) {
+            if !kind_ok || !seed_owners.contains(&edge.from_id) {
                 continue;
             }
             if u32::try_from(edges_out.len()).unwrap_or(u32::MAX)
@@ -946,13 +1064,14 @@ fn enrich_with_relations(
                     Some(1),
                     "relation enrichment edge cap reached",
                 );
+                capped = true;
                 break;
             }
             edges_out.push(edge.clone());
             if let Some(ref tid) = edge.to_id
                 && !existing_ids.contains(tid)
-                && let Some(dk) = metadata_index.doc_by_entity_id(tid)
-                && let Some(neighbor_doc) = state.documents.get(dk)
+                && let Some(neighbor_dk) = metadata_index.doc_by_entity_id(tid)
+                && let Some(neighbor_doc) = state.documents.get(neighbor_dk)
                 && filters.matches_document(neighbor_doc, as_of)
             {
                 existing_ids.insert(tid.clone());

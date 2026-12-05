@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::dependencies::DependencyRecord;
 use crate::error::CoreError;
 use crate::id_gen::{content_hash_bytes, make_generation_id, shard_bucket};
-use crate::memory_store::MemoryStore;
-use crate::ports::{DocumentFacts, GenerationState, IndexedDocument};
+use crate::memory_store::{MemoryStore, PendingShardEntries};
+use crate::ports::{DocumentFacts, GenerationState, IndexedDocument, RegionTerms};
 use crate::snapshot::{compress_bytes, decompress_bytes};
 
 const SHARD_MAGIC: &[u8; 8] = b"OKFSNS01";
@@ -45,6 +45,8 @@ struct MetaShardPayload {
 #[derive(Serialize, Deserialize)]
 struct RegionsShardPayload {
     entries: Vec<(DocumentKey, Vec<SourceRegion>)>,
+    #[serde(default)]
+    terms: Vec<(DocumentKey, Vec<RegionTerms>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +154,10 @@ fn export_bucket_shards(
             .iter()
             .map(|(k, d)| ((*k).clone(), d.regions.clone()))
             .collect(),
+        terms: docs
+            .iter()
+            .map(|(k, d)| ((*k).clone(), d.region_terms.clone()))
+            .collect(),
     };
     push_shard(
         ShardRole::Regions,
@@ -245,6 +251,7 @@ pub fn open_from_shard_manifest(manifest_bytes: &[u8]) -> Result<MemoryStore, Co
             message: "OSNM manifest version vector is incompatible with this runtime".to_owned(),
         });
     }
+    validate_shard_manifest_descriptors(&manifest)?;
 
     let shard_state = compute_shard_load_state(&manifest, &BTreeSet::new());
     let initial_state = GenerationState {
@@ -314,12 +321,13 @@ pub fn load_shard_into_store(
             message: "sharded store missing generation state".to_owned(),
         })?;
 
-    hydrate_payload(&mut state, frame.role, &frame.raw_bytes)?;
+    let mut pending = store.pending_shards_clone();
+    hydrate_payload(&mut state, &mut pending, frame.role, &frame.raw_bytes)?;
     let mut loaded = store.loaded_shard_ids().clone();
     loaded.insert(descriptor.id.clone());
     let new_load_state = compute_shard_load_state(&manifest, &loaded);
     state.shard_state = Some(new_load_state);
-    let committed = store.commit_hydrated_shard(descriptor.id.clone(), state);
+    let committed = store.commit_hydrated_shard(descriptor.id.clone(), state, pending);
     assert!(committed.loaded_shards <= committed.total_shards);
     Ok(committed)
 }
@@ -438,83 +446,182 @@ fn verify_and_decode_shard_frame(
     })
 }
 
+fn validate_shard_manifest_descriptors(manifest: &ShardManifest) -> Result<(), CoreError> {
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_role_buckets: BTreeSet<(ShardRole, u32)> = BTreeSet::new();
+    let mut total_raw: u64 = 0;
+    for desc in &manifest.shards {
+        if desc.id.is_empty() || !seen_ids.insert(desc.id.as_str()) {
+            return Err(CoreError::corrupt_snapshot(
+                "manifest contains empty or duplicate shard id",
+            ));
+        }
+        if desc.bucket >= manifest.shard_count {
+            return Err(CoreError::corrupt_snapshot(
+                "manifest shard bucket out of range",
+            ));
+        }
+        if !seen_role_buckets.insert((desc.role, desc.bucket)) {
+            return Err(CoreError::corrupt_snapshot(
+                "manifest contains duplicate (role, bucket) descriptor",
+            ));
+        }
+        if desc.raw_bytes > limits::SHARD_DECOMPRESSED_BYTES_MAX {
+            return Err(CoreError::corrupt_snapshot(
+                "manifest shard raw_bytes exceeds SHARD_DECOMPRESSED_BYTES_MAX",
+            ));
+        }
+        let fname = desc.file.as_str();
+        let has_osns_ext = fname
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("osns"));
+        if fname.contains('/') || fname.contains('\\') || fname.contains(':') || !has_osns_ext {
+            return Err(CoreError::corrupt_snapshot(format!(
+                "manifest shard file '{fname}' must be a local .osns filename"
+            )));
+        }
+        total_raw = total_raw.saturating_add(desc.raw_bytes);
+        if total_raw > limits::SNAPSHOT_BYTES_MAX {
+            return Err(CoreError::corrupt_snapshot(
+                "manifest aggregate raw_bytes exceeds SNAPSHOT_BYTES_MAX",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn hydrate_payload(
     state: &mut GenerationState,
+    pending: &mut PendingShardEntries,
     role: ShardRole,
     raw_bytes: &[u8],
 ) -> Result<(), CoreError> {
     match role {
-        ShardRole::Meta => {
-            let payload: MetaShardPayload =
-                serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
-                    message: format!("invalid meta shard JSON: {err}"),
-                })?;
-            for (bk, ex) in payload.excluded_paths {
-                state.excluded_paths.entry(bk).or_default().extend(ex);
-            }
-            for doc in payload.documents {
-                let existing = state.documents.remove(&doc.key);
-                let (regions, deps, source_text) = match existing {
-                    Some(prev) => (prev.regions, prev.dependencies, prev.source_text),
-                    None => (
-                        Vec::new(),
-                        DependencyRecord::for_document(doc.key.clone()),
-                        None,
-                    ),
-                };
-                state.documents.insert(
-                    doc.key,
-                    IndexedDocument {
-                        record: doc.record,
-                        concept: doc.concept,
-                        sections: doc.sections,
-                        sources: doc.sources,
-                        footnotes: doc.footnotes,
-                        occurrences: doc.occurrences,
-                        edges: doc.edges,
-                        regions,
-                        dependencies: deps,
-                        source_text,
-                        modified_at: doc.modified_at,
-                    },
-                );
-            }
+        ShardRole::Meta => hydrate_meta_shard(state, pending, raw_bytes),
+        ShardRole::Regions => hydrate_regions_shard(state, pending, raw_bytes),
+        ShardRole::Deps => hydrate_deps_shard(state, pending, raw_bytes),
+        ShardRole::Source => hydrate_source_shard(state, pending, raw_bytes),
+    }
+}
+
+fn hydrate_meta_shard(
+    state: &mut GenerationState,
+    pending: &mut PendingShardEntries,
+    raw_bytes: &[u8],
+) -> Result<(), CoreError> {
+    let payload: MetaShardPayload =
+        serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
+            message: format!("invalid meta shard JSON: {err}"),
+        })?;
+    for (bk, ex) in payload.excluded_paths {
+        state.excluded_paths.entry(bk).or_default().extend(ex);
+    }
+    for doc in payload.documents {
+        let existing = state.documents.remove(&doc.key);
+        let (mut regions, mut region_terms, mut deps, mut source_text) = match existing {
+            Some(prev) => (
+                prev.regions,
+                prev.region_terms,
+                prev.dependencies,
+                prev.source_text,
+            ),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                DependencyRecord::for_document(doc.key.clone()),
+                None,
+            ),
+        };
+        if let Some((p_regions, p_terms)) = pending.regions.remove(&doc.key) {
+            regions = p_regions;
+            region_terms = p_terms;
         }
-        ShardRole::Regions => {
-            let payload: RegionsShardPayload =
-                serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
-                    message: format!("invalid regions shard JSON: {err}"),
-                })?;
-            for (key, regions) in payload.entries {
-                if let Some(doc) = state.documents.get_mut(&key) {
-                    doc.regions = regions;
-                }
-            }
+        if let Some(p_deps) = pending.deps.remove(&doc.key) {
+            deps = p_deps;
         }
-        ShardRole::Deps => {
-            let payload: DepsShardPayload =
-                serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
-                    message: format!("invalid deps shard JSON: {err}"),
-                })?;
-            for (key, deps, facts) in payload.entries {
-                if let Some(doc) = state.documents.get_mut(&key) {
-                    doc.dependencies = deps;
-                }
-                if let Some(f) = facts {
-                    state.facts.insert(key, Arc::new(f));
-                }
-            }
+        if let Some(p_src) = pending.sources.remove(&doc.key) {
+            source_text = Some(p_src);
         }
-        ShardRole::Source => {
-            let payload: SourceShardPayload =
-                serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
-                    message: format!("invalid source shard JSON: {err}"),
-                })?;
-            for (key, text) in payload.entries {
-                if let Some(doc) = state.documents.get_mut(&key) {
-                    doc.source_text = Some(text);
-                }
-            }
+        state.documents.insert(
+            doc.key,
+            IndexedDocument {
+                record: doc.record,
+                concept: doc.concept,
+                sections: doc.sections,
+                sources: doc.sources,
+                footnotes: doc.footnotes,
+                occurrences: doc.occurrences,
+                edges: doc.edges,
+                regions,
+                region_terms,
+                dependencies: deps,
+                source_text,
+                modified_at: doc.modified_at,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn hydrate_regions_shard(
+    state: &mut GenerationState,
+    pending: &mut PendingShardEntries,
+    raw_bytes: &[u8],
+) -> Result<(), CoreError> {
+    let payload: RegionsShardPayload =
+        serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
+            message: format!("invalid regions shard JSON: {err}"),
+        })?;
+    let mut terms_map: BTreeMap<DocumentKey, Vec<RegionTerms>> =
+        payload.terms.into_iter().collect();
+    for (key, regions) in payload.entries {
+        let terms = terms_map.remove(&key).unwrap_or_default();
+        if let Some(doc) = state.documents.get_mut(&key) {
+            doc.regions = regions;
+            doc.region_terms = terms;
+        } else {
+            pending.regions.insert(key, (regions, terms));
+        }
+    }
+    Ok(())
+}
+
+fn hydrate_deps_shard(
+    state: &mut GenerationState,
+    pending: &mut PendingShardEntries,
+    raw_bytes: &[u8],
+) -> Result<(), CoreError> {
+    let payload: DepsShardPayload =
+        serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
+            message: format!("invalid deps shard JSON: {err}"),
+        })?;
+    for (key, deps, facts) in payload.entries {
+        if let Some(doc) = state.documents.get_mut(&key) {
+            doc.dependencies = deps;
+        } else {
+            pending.deps.insert(key.clone(), deps);
+        }
+        if let Some(f) = facts {
+            state.facts.insert(key, Arc::new(f));
+        }
+    }
+    Ok(())
+}
+
+fn hydrate_source_shard(
+    state: &mut GenerationState,
+    pending: &mut PendingShardEntries,
+    raw_bytes: &[u8],
+) -> Result<(), CoreError> {
+    let payload: SourceShardPayload =
+        serde_json::from_slice(raw_bytes).map_err(|err| CoreError::CorruptSnapshot {
+            message: format!("invalid source shard JSON: {err}"),
+        })?;
+    for (key, text) in payload.entries {
+        if let Some(doc) = state.documents.get_mut(&key) {
+            doc.source_text = Some(text);
+        } else {
+            pending.sources.insert(key, text);
         }
     }
     Ok(())

@@ -4,13 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use okf_search_types::{DocumentKey, GenerationId, IndexGeneration, ShardLoadState, ShardManifest};
+use okf_search_types::{
+    DocumentKey, GenerationId, IndexGeneration, ShardLoadState, ShardManifest, SourceRegion,
+};
 
 use crate::dependencies::{DependencyRecord, ReverseDependencyIndex};
 use crate::error::CoreError;
 use crate::ports::{
     DependencyLookup, DocumentFacts, FactRetention, GenerationState, IndexManifestHeader,
-    IndexSnapshot, IndexStore, PublishOutcome, WriteBatch,
+    IndexSnapshot, IndexStore, PublishOutcome, RegionTerms, WriteBatch,
 };
 
 /// Immutable generation-pinned snapshot returned by `MemoryStore::snapshot`.
@@ -29,6 +31,17 @@ impl IndexSnapshot for MemorySnapshot {
     }
 }
 
+/// Buffered non-`Meta` shard payloads awaiting their bucket's `Meta` shard during out-of-order loads.
+#[derive(Debug, Default, Clone)]
+pub struct PendingShardEntries {
+    /// Regions and pre-analyzed region terms buffered before `Meta` arrived.
+    pub regions: BTreeMap<DocumentKey, (Vec<SourceRegion>, Vec<RegionTerms>)>,
+    /// Dependency records buffered before `Meta` arrived.
+    pub deps: BTreeMap<DocumentKey, DependencyRecord>,
+    /// Raw UTF-8 source texts buffered before `Meta` arrived.
+    pub sources: BTreeMap<DocumentKey, String>,
+}
+
 /// Pure-Rust `IndexStore` holding immutable `Arc`-shared generation snapshots in RAM.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
@@ -36,6 +49,7 @@ pub struct MemoryStore {
     rev_deps: Option<ReverseDependencyIndex>,
     sharded_manifest: Option<ShardManifest>,
     loaded_shards: BTreeSet<String>,
+    pending_shards: PendingShardEntries,
 }
 
 impl MemoryStore {
@@ -60,6 +74,7 @@ impl MemoryStore {
             rev_deps: Some(rev_deps),
             sharded_manifest: None,
             loaded_shards: BTreeSet::new(),
+            pending_shards: PendingShardEntries::default(),
         }
     }
 
@@ -76,7 +91,14 @@ impl MemoryStore {
             rev_deps: Some(ReverseDependencyIndex::default()),
             sharded_manifest: Some(manifest),
             loaded_shards: BTreeSet::new(),
+            pending_shards: PendingShardEntries::default(),
         }
+    }
+
+    /// Returns a cloned copy of buffered out-of-order shard entries awaiting their `Meta` shard.
+    #[must_use]
+    pub fn pending_shards_clone(&self) -> PendingShardEntries {
+        self.pending_shards.clone()
     }
 
     /// Returns the active `ShardManifest` when initialized via `from_shard_manifest`.
@@ -102,9 +124,11 @@ impl MemoryStore {
         &mut self,
         shard_id: String,
         new_state: GenerationState,
+        pending_shards: PendingShardEntries,
     ) -> ShardLoadState {
         assert_ne!(shard_id, "");
         self.loaded_shards.insert(shard_id);
+        self.pending_shards = pending_shards;
         let deps_map: BTreeMap<DocumentKey, DependencyRecord> = new_state
             .documents
             .iter()
@@ -182,6 +206,7 @@ impl IndexStore for MemoryStore {
         // Direct mutation supersedes any prior partial sharded manifest tracking.
         self.sharded_manifest = None;
         self.loaded_shards.clear();
+        self.pending_shards = PendingShardEntries::default();
         assert!(self.current.is_some());
         assert_ne!(gen_id.as_str(), "");
         Ok(PublishOutcome {

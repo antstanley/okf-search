@@ -15,9 +15,11 @@ import {
   type AdmissionPolicyInput,
   AdmissionPolicySchema,
   BundleKeySchema,
+  isSafeShardFileName,
   type MutationOp,
   type MutationReport,
   type OpenSnapshotOptions,
+  type ShardManifest,
   ShardManifestSchema,
   type ShardedSnapshotOptions,
   type SnapshotOptions,
@@ -52,10 +54,37 @@ async function writeAtomicFile(destPath: string, bytes: Uint8Array): Promise<voi
   }
 }
 
-function isSafeShardFileName(name: string): boolean {
-  return (
-    name.length > 0 && !name.includes('/') && !name.includes('\\') && name !== '.' && name !== '..'
-  );
+function compileExcludeGlob(pattern: string): RegExp {
+  let out = '^';
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 3;
+        } else {
+          out += '.*';
+          i += 2;
+        }
+      } else {
+        out += '[^/]*';
+        i += 1;
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+      i += 1;
+    } else if (ch !== undefined && /[.+^${}()|[\]\\]/.test(ch)) {
+      out += `\\${ch}`;
+      i += 1;
+    } else if (ch !== undefined) {
+      out += ch;
+      i += 1;
+    }
+  }
+  out += '$';
+  return new RegExp(out);
 }
 
 function isMarkdownFile(fileName: string, allowMarkdownExt: boolean): boolean {
@@ -69,6 +98,7 @@ async function collectBundleOps(
   policy: AdmissionPolicy,
   ops: MutationOp[],
 ): Promise<void> {
+  const excludeRegexes = policy.excludes.map(compileExcludeGlob);
   const stack: string[] = [''];
   while (stack.length > 0) {
     const relDir = stack.pop();
@@ -93,6 +123,9 @@ async function collectBundleOps(
         continue;
       }
       if (!stat.isFile()) {
+        continue;
+      }
+      if (excludeRegexes.some((re) => re.test(relPosix))) {
         continue;
       }
       if (isMarkdownFile(name, policy.allow_markdown_extension)) {
@@ -206,15 +239,30 @@ export async function loadShardedSnapshotFromDir(
   options?: LoadShardedDirOptions,
 ): Promise<OkfIndex> {
   const manifestPath = path.join(dir_path, 'manifest.osnm');
-  const rawBuf = await readFile(manifestPath);
-  const manifestBytes = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
-  const parsedJson: unknown = JSON.parse(new TextDecoder().decode(manifestBytes));
-  const manifestRes = v.safeParse(ShardManifestSchema, parsedJson);
-  if (!manifestRes.success) {
-    throw new OkfSearchError('corrupt_snapshot', 'manifest.osnm failed schema validation');
+  let rawBuf: Buffer;
+  try {
+    rawBuf = await readFile(manifestPath);
+  } catch (err: unknown) {
+    throw new OkfSearchError('io_error', `failed reading '${manifestPath}': ${String(err)}`);
   }
-  const manifest = manifestRes.output;
+  const manifestBytes = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+  // Let Rust validate size, JSON, VersionVector (`incompatible_index`), and descriptors FIRST.
   const index = OkfIndex.fromShardManifest(manifestBytes);
+  let manifest: ShardManifest;
+  try {
+    const parsedJson: unknown = JSON.parse(new TextDecoder().decode(manifestBytes));
+    const manifestRes = v.safeParse(ShardManifestSchema, parsedJson);
+    if (!manifestRes.success) {
+      throw new OkfSearchError('corrupt_snapshot', 'manifest.osnm failed schema validation');
+    }
+    manifest = manifestRes.output;
+  } catch (err: unknown) {
+    index.dispose();
+    if (err instanceof OkfSearchError) {
+      throw err;
+    }
+    throw new OkfSearchError('corrupt_snapshot', `invalid manifest.osnm JSON: ${String(err)}`);
+  }
   const sourceMode: SourceLoadMode = options?.source_mode ?? 'eager';
   const loadDeps = options?.load_deps ?? false;
 
@@ -226,7 +274,13 @@ export async function loadShardedSnapshotFromDir(
       if (!isSafeShardFileName(desc.file)) {
         throw new OkfSearchError('corrupt_snapshot', `unsafe shard file '${desc.file}'`);
       }
-      const shardBuf = await readFile(path.join(dir_path, desc.file));
+      const shardPath = path.join(dir_path, desc.file);
+      let shardBuf: Buffer;
+      try {
+        shardBuf = await readFile(shardPath);
+      } catch (err: unknown) {
+        throw new OkfSearchError('io_error', `failed reading shard '${shardPath}': ${String(err)}`);
+      }
       index.loadShard(new Uint8Array(shardBuf.buffer, shardBuf.byteOffset, shardBuf.byteLength));
     }
   };
@@ -240,10 +294,14 @@ export async function loadShardedSnapshotFromDir(
       await loadRole('deps');
     }
     switch (sourceMode) {
-      case 'eager':
-        await loadRole('source');
-        options?.on_stage_ready?.('source', index);
+      case 'eager': {
+        const hasSourceShards = manifest.shards.some((d) => d.role === 'source');
+        if (hasSourceShards) {
+          await loadRole('source');
+          options?.on_stage_ready?.('source', index);
+        }
         break;
+      }
       case 'lazy':
       case 'none':
         break;

@@ -243,12 +243,24 @@ fn parse_block_mapping(
     depth: usize,
     path: &mut Vec<String>,
 ) -> Vec<MetadataMapEntry> {
+    let mut seen_key_spans: BTreeMap<String, Vec<SourceSpan>> = BTreeMap::new();
+    let entries = parse_block_mapping_into(state, min_indent, depth, path, &mut seen_key_spans);
+    record_duplicate_keys(state, path, seen_key_spans);
+    entries
+}
+
+fn parse_block_mapping_into(
+    state: &mut ParserState<'_>,
+    min_indent: usize,
+    depth: usize,
+    path: &mut Vec<String>,
+    seen_key_spans: &mut BTreeMap<String, Vec<SourceSpan>>,
+) -> Vec<MetadataMapEntry> {
     if depth >= state.limits.frontmatter_depth_max {
         state.mark_unsupported();
         return Vec::new();
     }
     let mut entries: Vec<MetadataMapEntry> = Vec::new();
-    let mut seen_key_spans: BTreeMap<String, Vec<SourceSpan>> = BTreeMap::new();
     let mut expected_indent: Option<usize> = None;
 
     while state.cursor < state.lines.len() {
@@ -299,6 +311,7 @@ fn parse_block_mapping(
             .saturating_add(after_colon_rel);
         state.cursor = state.cursor.saturating_add(1);
 
+        let within_budget = state.value_nodes < state.limits.frontmatter_values_max;
         path.push(key_text.clone());
         let value = parse_value_after_colon(
             state,
@@ -315,13 +328,16 @@ fn parse_block_mapping(
             .entry(key_text.clone())
             .or_default()
             .push(key_span);
-        entries.push(MetadataMapEntry {
-            key: key_text,
-            value,
-        });
+        if within_budget {
+            entries.push(MetadataMapEntry {
+                key: key_text,
+                value,
+            });
+        } else {
+            state.partial_coverage = true;
+        }
     }
 
-    record_duplicate_keys(state, path, seen_key_spans);
     entries
 }
 
@@ -356,6 +372,7 @@ fn parse_block_sequence(
             break;
         };
         let dash_offset = line.content_offset;
+        let within_budget = state.value_nodes < state.limits.frontmatter_values_max;
         let item_idx = items.len();
         path.push(item_idx.to_string());
         let item_val = parse_sequence_item(
@@ -368,7 +385,11 @@ fn parse_block_sequence(
             path,
         );
         path.pop();
-        items.push(item_val);
+        if within_budget {
+            items.push(item_val);
+        } else {
+            state.partial_coverage = true;
+        }
     }
     items
 }
@@ -501,14 +522,8 @@ fn parse_compact_mapping_item(
         key,
         value: first_val,
     }];
-    let mut siblings = parse_block_mapping(state, item_col, depth, path);
-    // Merge duplicate key detection between first compact pair and aligned siblings.
-    for sib in &siblings {
-        seen_spans
-            .entry(sib.key.clone())
-            .or_default()
-            .push(sib.value.span());
-    }
+    // Share `seen_spans` with aligned siblings so duplicate keys are recorded exactly once.
+    let mut siblings = parse_block_mapping_into(state, item_col, depth, path, &mut seen_spans);
     record_duplicate_keys(state, path, seen_spans);
     entries.append(&mut siblings);
     let end_byte = entries
@@ -648,7 +663,7 @@ fn parse_inline_value(
     } else if body.starts_with('|') || body.starts_with('>') {
         parse_block_scalar(state, body, body_start, line_byte_end, parent_indent)
     } else if body.starts_with('[') || body.starts_with('{') {
-        parse_flow_collection(state, body, body_start, line_byte_end, depth)
+        parse_flow_collection(state, body, body_start, line_byte_end, depth, path)
     } else if body.starts_with('\'') {
         parse_single_quoted_multiline(state, body, body_start, line_byte_end)
     } else if body.starts_with('"') {
@@ -1006,6 +1021,7 @@ fn parse_flow_collection(
     byte_start: usize,
     line_byte_end: usize,
     depth: usize,
+    path: &mut Vec<String>,
 ) -> MetadataValue {
     let mut combined = first_part.to_owned();
     let mut end_byte = line_byte_end;
@@ -1023,7 +1039,7 @@ fn parse_flow_collection(
     }
     let span = state.line_index.span(byte_start, end_byte);
     let mut pos = 0usize;
-    let Some(val) = parse_flow_value(state, &combined, &mut pos, span, depth) else {
+    let Some(val) = parse_flow_value(state, &combined, &mut pos, span, depth, path) else {
         state.mark_unsupported();
         return state.alloc_node(MetadataValue::Null { span });
     };
@@ -1041,6 +1057,7 @@ fn parse_flow_value(
     pos: &mut usize,
     span: SourceSpan,
     depth: usize,
+    path: &mut Vec<String>,
 ) -> Option<MetadataValue> {
     if depth >= state.limits.frontmatter_depth_max {
         state.mark_unsupported();
@@ -1049,9 +1066,9 @@ fn parse_flow_value(
     skip_flow_ws(src, pos);
     let rest = &src[*pos..];
     if rest.starts_with('[') {
-        parse_flow_seq(state, src, pos, span, depth.saturating_add(1))
+        parse_flow_seq(state, src, pos, span, depth.saturating_add(1), path)
     } else if rest.starts_with('{') {
-        parse_flow_map(state, src, pos, span, depth.saturating_add(1))
+        parse_flow_map(state, src, pos, span, depth.saturating_add(1), path)
     } else if rest.starts_with('\'') {
         let (decoded, consumed) = decode_single_quoted_prefix(rest)?;
         *pos = pos.saturating_add(consumed);
@@ -1094,6 +1111,7 @@ fn parse_flow_seq(
     pos: &mut usize,
     span: SourceSpan,
     depth: usize,
+    path: &mut Vec<String>,
 ) -> Option<MetadataValue> {
     *pos = pos.saturating_add(1); // skip '['
     let mut items = Vec::new();
@@ -1106,8 +1124,16 @@ fn parse_flow_seq(
         if *pos >= src.len() {
             return None;
         }
-        let item = parse_flow_value(state, src, pos, span, depth)?;
-        items.push(item);
+        let within_budget = state.value_nodes < state.limits.frontmatter_values_max;
+        let idx_str = items.len().to_string();
+        path.push(idx_str);
+        let item = parse_flow_value(state, src, pos, span, depth, path)?;
+        path.pop();
+        if within_budget {
+            items.push(item);
+        } else {
+            state.partial_coverage = true;
+        }
         skip_flow_ws(src, pos);
         if src[*pos..].starts_with(',') {
             *pos = pos.saturating_add(1);
@@ -1123,13 +1149,16 @@ fn parse_flow_map(
     pos: &mut usize,
     span: SourceSpan,
     depth: usize,
+    path: &mut Vec<String>,
 ) -> Option<MetadataValue> {
     *pos = pos.saturating_add(1); // skip '{'
     let mut entries = Vec::new();
+    let mut seen_key_spans: BTreeMap<String, Vec<SourceSpan>> = BTreeMap::new();
     loop {
         skip_flow_ws(src, pos);
         if src[*pos..].starts_with('}') {
             *pos = pos.saturating_add(1);
+            record_duplicate_keys(state, path, seen_key_spans);
             return Some(state.alloc_node(MetadataValue::Map { entries, span }));
         }
         if *pos >= src.len() {
@@ -1142,12 +1171,20 @@ fn parse_flow_map(
         }
         *pos = pos.saturating_add(1);
         skip_flow_ws(src, pos);
+        let within_budget = state.value_nodes < state.limits.frontmatter_values_max;
+        path.push(key.clone());
         let value = if src[*pos..].starts_with([',', '}']) {
             state.alloc_node(MetadataValue::Null { span })
         } else {
-            parse_flow_value(state, src, pos, span, depth)?
+            parse_flow_value(state, src, pos, span, depth, path)?
         };
-        entries.push(MetadataMapEntry { key, value });
+        path.pop();
+        seen_key_spans.entry(key.clone()).or_default().push(span);
+        if within_budget {
+            entries.push(MetadataMapEntry { key, value });
+        } else {
+            state.partial_coverage = true;
+        }
         skip_flow_ws(src, pos);
         if src[*pos..].starts_with(',') {
             *pos = pos.saturating_add(1);

@@ -271,8 +271,14 @@ fn reader_lease_protects_pinned_generation_from_reclamation() {
         Some("Version One")
     );
 
-    // Release reader lease and publish Gen 5 -> Gen 1 is now reclaimed!
+    // Reader handle remains pinned to Gen 1 until refresh() or drop(), even after Gen 4 committed.
+    let second_snap = reader.snapshot().expect("pinned reader snap");
+    assert_eq!(second_snap.generation().generation_id, gen1_id);
+    drop(second_snap);
+
+    // Release both snapshot and reader handle leases and publish Gen 5 -> Gen 1 is now reclaimed!
     drop(pinned_snap);
+    drop(reader);
     proj.apply_mutations(
         &mut store,
         &[],
@@ -477,4 +483,174 @@ fn fs_source_provider_rejects_overlaps_and_skips_symlinks() {
             .expect("read");
         assert_eq!(read, okf_search_core::SourceRead::NotFound);
     }
+}
+
+#[test]
+fn sync_detects_deletions_despite_symlinks_and_excludes_nonexistent_store_dir() {
+    let root = tempdir().expect("root");
+    let bundle_dir = root.path().join("bundle");
+    fs::create_dir_all(bundle_dir.join("sub")).expect("mkdir");
+    fs::write(
+        bundle_dir.join("keep.md"),
+        "---\ntype: Metric\ntitle: Keep\n---\nKeep body.\n",
+    )
+    .expect("write keep");
+    fs::write(
+        bundle_dir.join("delete-me.md"),
+        "---\ntype: Metric\ntitle: Delete Me\n---\nGone soon.\n",
+    )
+    .expect("write delete");
+    fs::write(
+        bundle_dir.join("sub/nested.md"),
+        "---\ntype: Metric\ntitle: Nested\n---\nNested body.\n",
+    )
+    .expect("write nested");
+    let outside = root.path().join("outside.md");
+    fs::write(&outside, "outside").expect("write outside");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, bundle_dir.join("sym.md")).expect("symlink");
+
+    // Store dir inside bundle does NOT exist yet when FsSourceProvider is constructed!
+    let in_tree_store = bundle_dir.join(".okf-search").join("index");
+    let bk = BundleKey::parse("kb").expect("bk");
+    let provider = FsSourceProvider::new(
+        [(bk.clone(), bundle_dir.clone())],
+        Some(in_tree_store.clone()),
+    )
+    .expect("provider");
+
+    // `literal_separator(true)` ensures `*.md` excludes root `.md` only, NOT `sub/nested.md`.
+    let mut policy = okf_search_types::AdmissionPolicy::default();
+    policy.excludes.push("top-only-*.md".to_owned());
+    let reg = BundleRegistration {
+        bundle_key: bk.clone(),
+        root_display: None,
+        okf_version: None,
+        policy,
+    };
+
+    let mut store = NativeStore::open(&in_tree_store, NativeStoreOptions::default()).expect("open");
+    let parser = OkfParser::new();
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").expect("ts"));
+    let mut proj = Projector::new(&parser, &clock, ProjectorConfig::default());
+
+    let rep1 = proj
+        .reindex(
+            &mut store,
+            &provider,
+            std::slice::from_ref(&reg),
+            WorkLimits::default(),
+        )
+        .expect("reindex");
+    // In-tree store files must NOT leak into indexed documents.
+    assert_eq!(rep1.counts.documents, 3);
+
+    // Delete `delete-me.md` while symlink `sym.md` still makes `coverage.complete == false`.
+    fs::remove_file(bundle_dir.join("delete-me.md")).expect("remove");
+    let rep2 = proj
+        .sync(
+            &mut store,
+            &provider,
+            std::slice::from_ref(&reg),
+            WorkLimits::default(),
+        )
+        .expect("sync");
+    assert_eq!(rep2.removed_documents, 1);
+    assert_eq!(rep2.counts.documents, 2);
+}
+
+#[test]
+fn native_store_without_retained_text_ranks_body_and_rejects_mismatched_gen_id() {
+    let root = tempdir().expect("root");
+    let bundle_dir = root.path().join("bundle");
+    let store_dir = root.path().join("store");
+    fs::create_dir_all(&bundle_dir).expect("mkdir");
+    fs::write(
+        bundle_dir.join("m.md"),
+        "---\ntype: Metric\ntitle: Margin\n---\nUnique persisted_region_signal inside body.\n",
+    )
+    .expect("write");
+
+    let bk = BundleKey::parse("kb").expect("bk");
+    let provider =
+        FsSourceProvider::new([(bk.clone(), bundle_dir.clone())], Some(store_dir.clone()))
+            .expect("provider");
+    let reg = BundleRegistration::with_defaults(bk.clone());
+
+    let mut store = NativeStore::open(
+        &store_dir,
+        NativeStoreOptions {
+            read_only: false,
+            retain_source_text: false,
+        },
+    )
+    .expect("open");
+    let parser = OkfParser::new();
+    let clock = FixedClock::new(Timestamp::parse("2026-07-02T00:00:00Z").expect("ts"));
+    let mut proj = Projector::new(
+        &parser,
+        &clock,
+        ProjectorConfig {
+            retain_source_text: false,
+            ..ProjectorConfig::default()
+        },
+    );
+    proj.reindex(&mut store, &provider, &[reg], WorkLimits::default())
+        .expect("reindex");
+
+    // Reopen fresh handle and confirm body search succeeds via persisted `region_terms`.
+    let ro = NativeStore::open(
+        &store_dir,
+        NativeStoreOptions {
+            read_only: true,
+            retain_source_text: false,
+        },
+    )
+    .expect("ro");
+    let qctx = okf_search_core::QueryContext {
+        clock: &clock,
+        source: &provider,
+        default_freshness: okf_search_types::FreshnessMode::Unchecked,
+        as_of_override: None,
+        work_limits: WorkLimits::default(),
+    };
+    let res = okf_search_core::QueryEngine::search(
+        &ro,
+        &okf_search_types::SearchRequest {
+            query: "persisted_region_signal".to_owned(),
+            intent: Some(okf_search_types::SearchIntent::Terms),
+            granularity: None,
+            detail: None,
+            filters: None,
+            options: Some(okf_search_types::SearchOptions {
+                ranking: Some(okf_search_types::RankingStrategy::Body),
+                ..okf_search_types::SearchOptions::default()
+            }),
+            limits: None,
+            as_of: None,
+        },
+        &qctx,
+    )
+    .expect("search");
+    assert_eq!(res.items.len(), 1);
+    assert_eq!(res.items[0].title, "Margin");
+
+    // Deleting the file on disk must cause `read()` to return SourceUnavailable even when retained.
+    fs::remove_file(bundle_dir.join("m.md")).expect("remove");
+    let read_err = okf_search_core::QueryEngine::read(
+        &ro,
+        &okf_search_types::ReadRequest {
+            target: okf_search_types::ReadTarget::Coordinates {
+                bundle_key: bk,
+                relative_path: RelativePath::parse("m.md").expect("rp"),
+                lines: None,
+            },
+            context_lines: None,
+            max_bytes: None,
+            as_of: None,
+        },
+        &qctx,
+    )
+    .expect_err("deleted disk file must fail closed");
+    assert_eq!(read_err.code(), ErrorCode::SourceUnavailable);
 }

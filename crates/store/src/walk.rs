@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use okf_search_core::{
     CoreError, EnumeratedBundle, EnumeratedFile, FileStat, SourceProvider, SourceRead, WorkBudget,
@@ -71,7 +71,7 @@ impl FsSourceProvider {
             bundles.insert(key, canonical);
         }
 
-        let store_dir_canonical = store_dir.as_ref().and_then(|p| fs::canonicalize(p).ok());
+        let store_dir_canonical = store_dir.as_deref().and_then(canonicalize_best_effort);
         assert_eq!(bundles.len(), canonical_list.len());
         Ok(Self {
             bundles,
@@ -131,6 +131,10 @@ impl FsSourceProvider {
 }
 
 impl SourceProvider for FsSourceProvider {
+    fn has_bundle(&self, bundle: &BundleKey) -> bool {
+        self.bundles.contains_key(bundle)
+    }
+
     fn enumerate_bundle(
         &self,
         bundle: &BundleKey,
@@ -215,6 +219,7 @@ impl SourceProvider for FsSourceProvider {
             excluded_paths,
             coverage,
             truncations,
+            walk_truncated,
         })
     }
 
@@ -245,7 +250,7 @@ impl SourceProvider for FsSourceProvider {
             return Ok(SourceRead::Oversized { byte_len: stat_len });
         }
         if !budget.try_consume_source_file() || !budget.try_consume_source_bytes(stat_len) {
-            return Ok(SourceRead::NotFound);
+            return Ok(SourceRead::BudgetExceeded);
         }
 
         let file = match File::open(&full_path) {
@@ -377,10 +382,35 @@ fn admit_walk_entry(
     true
 }
 
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    // Resolve deepest existing ancestor (handles macOS `/var` -> `/private/var` for new store dirs).
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon_parent.push(seg);
+            }
+            return Some(canon_parent);
+        }
+        cur = parent;
+    }
+    None
+}
+
 fn build_exclude_globset(patterns: &[String]) -> Result<GlobSet, CoreError> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        let glob = Glob::new(pat)
+        let glob = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
             .map_err(|e| CoreError::invalid_config(format!("invalid exclude glob '{pat}': {e}")))?;
         builder.add(glob);
     }
