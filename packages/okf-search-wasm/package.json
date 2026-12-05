@@ -1,0 +1,47 @@
+{
+  "name": "okf-search-wasm",
+  "version": "0.1.0",
+  "description": "Universal pure-ESM WebAssembly SDK for OKF v0.2 knowledge search in Node.js and Web browsers.",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "wasm",
+    "README.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/web.js",
+      "node": "./dist/node-entry.js",
+      "default": "./dist/web.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "node": "./dist/node.js"
+    },
+    "./wasm": "./wasm/okf_search_wasm_bg.wasm"
+  },
+  "scripts": {
+    "build": "vp pack",
+    "check": "vp check",
+    "test": "vp test --run",
+    "bench": "vp test bench --run",
+    "knip": "knip --strict"
+  },
+  "dependencies": {
+    "valibot": "^1.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@vitest/browser-playwright": "5.1.2",
+    "knip": "^6.51.1",
+    "playwright": "^1.52.0",
+    "typescript": "^5.8.3",
+    "vite-plus": "1.9.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

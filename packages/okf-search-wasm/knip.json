@@ -1,0 +1,15 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/index.ts!",
+    "src/web.ts!",
+    "src/node-entry.ts!",
+    "src/node.ts!",
+    "tests/**/*.test.ts",
+    "tests/**/*.worker.ts",
+    "benches/**/*.bench.ts"
+  ],
+  "project": ["src/**/*.ts!", "tests/**/*.ts", "benches/**/*.ts"],
+  "ignore": ["wasm/**", "dist/**"],
+  "ignoreDependencies": ["playwright", "@vitest/browser-playwright"]
+}
