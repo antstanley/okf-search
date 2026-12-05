@@ -22,12 +22,12 @@ if [ -f "packages/okf-search-wasm/package.json" ]; then
   echo "==> Building WASM bundle"
   ./scripts/build-wasm.sh
 
-  echo "==> TypeScript check, knip, and tests"
+  echo "==> TypeScript check, knip, build, and tests"
   (
     cd packages/okf-search-wasm
     npm run check
     npm run knip
+    npm run build
     npm test
-    npm run pack:lib
   )
 fi

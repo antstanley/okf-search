@@ -34,6 +34,8 @@ jobs:
         run: cargo nextest run --workspace
       - name: Run doctests
         run: cargo test --doc --workspace
+      - name: Compile Criterion benchmarks
+        run: cargo bench --no-run -p okf-search-bench
 
   wasm-sdk:
     strategy:
@@ -59,10 +61,10 @@ jobs:
       - name: Install Playwright Chromium
         working-directory: packages/okf-search-wasm
         run: npx playwright install chromium
-      - name: Check, knip, test, and pack
+      - name: Check, knip, build, and test
         working-directory: packages/okf-search-wasm
         run: |
           npm run check
           npm run knip
+          npm run build
           npm test
-          npm run pack:lib
